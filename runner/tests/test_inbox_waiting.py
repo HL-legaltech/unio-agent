@@ -121,7 +121,10 @@ class Waiting(HomeCase):
 
     def runner(self, **env):
         os.environ.update(env)
-        return inbox.Runner(inbox.Config(os.environ, "org_test"))
+        runner = inbox.Runner(inbox.Config(os.environ, "org_test"))
+        # Its thread would go on beating for the rest of the suite.
+        self.addCleanup(runner.presence.close, False)
+        return runner
 
     def log(self, event):
         lines = (self.state / "log.jsonl").read_text(encoding="utf-8").splitlines()
