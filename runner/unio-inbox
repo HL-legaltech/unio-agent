@@ -3472,7 +3472,11 @@ class Snapshots:
 
     @staticmethod
     def _refreshed(path):
-        """When the copy at `path` was last refreshed (time.time()), or None."""
+        """When the copy at `path` was last refreshed (time.time()), or None:
+        also when a runner killed during a checkout left files of two commits,
+        whatever the stamp says."""
+        if (path / ".git" / "unio-inbox-checkout").exists():
+            return None
         try:
             return (path / ".git" / "unio-inbox-refreshed").stat().st_mtime
         except OSError:
