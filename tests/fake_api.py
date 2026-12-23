@@ -22,6 +22,7 @@ Usage: fake_api.py <port> <log> <skill block file> <refused> <off> <good>[=<org>
 
 import json
 import os
+import socketserver
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -129,5 +130,13 @@ class Handler(BaseHTTPRequestHandler):
         return self.answer(404, {"error": "Não encontrado."})
 
 
+class LoopbackServer(HTTPServer):
+    def server_bind(self):
+        # HTTPServer also looks up the address's host name, which no test
+        # reads and which can stall for many seconds on macOS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 if __name__ == "__main__":
-    HTTPServer(("127.0.0.1", int(PORT)), Handler).serve_forever()
+    LoopbackServer(("127.0.0.1", int(PORT)), Handler).serve_forever()

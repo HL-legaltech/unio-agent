@@ -4,6 +4,7 @@ backend's validation and merge rules (docs/agent-status.md in the backend).
 A clock offset lets a test judge times as the server would."""
 import json
 import re
+import socketserver
 import threading
 import time
 import uuid
@@ -76,6 +77,14 @@ def utf16_length(text):
     return len(text.encode("utf-16-le")) // 2
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer also looks up the address's host name, which no test
+        # reads and which can stall for many seconds on macOS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class FakeApi:
     def __init__(self):
         self.tasks = set()  # task ids in the agent's teams
@@ -102,7 +111,7 @@ class FakeApi:
             def do_GET(self):
                 api.dispatch(self, "GET")
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = LoopbackServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.server.handle_error = lambda *a: None  # a hung request's client is gone by then
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

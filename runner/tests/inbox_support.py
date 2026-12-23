@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -99,6 +100,14 @@ class HomeCase(unittest.TestCase):
         return config
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer also looks up the address's host name, which no test
+        # reads and which can stall for many seconds on macOS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class FakeUnio:
     """Unio's API as the runner calls it, served from a thread on 127.0.0.1.
     GET /v1/agents/me answers by bearer token: RUNNER is a runner token of
@@ -136,7 +145,7 @@ class FakeUnio:
         self.stop_after_upload = False
         self.requests = []
         self.lock = threading.Lock()
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(self))
+        self.server = LoopbackServer(("127.0.0.1", 0), _handler(self))
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
