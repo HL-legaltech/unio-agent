@@ -234,6 +234,21 @@ class Refresh(Waiting):
         self.assertEqual(json.loads((self.state / "health.json").read_text(encoding="utf-8"))["repos"]
                          ["octo-org/api"]["sha"], new)
 
+    def test_an_idle_refresh_has_the_time_a_large_fetch_needs(self):
+        runner = self.runner()
+        self.cloned(runner)
+        real, limits = inbox.Snapshots._run, []
+
+        def watched(argv, timeout, label, limit=None):
+            if label == "git fetch":
+                limits.append(min(timeout, limit.until - time.monotonic()))
+            return real(argv, timeout, label, limit)
+
+        with mock.patch.object(inbox.Snapshots, "_run", staticmethod(watched)):
+            runner.locked_poll()
+        given, = limits
+        self.assertGreater(given, 240)
+
     def test_an_idle_refresh_gives_way(self):
         runner = self.runner()
         self.cloned(runner)

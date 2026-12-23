@@ -263,7 +263,9 @@ REFRESH_THREADS = 4
 CLONE_LIMIT = 600
 # Idle, a copy is refreshed before REPO_REFRESH, so an answer finds it fresh.
 IDLE_REFRESH = timedelta(minutes=7)
-IDLE_REFRESH_LIMIT = 60
+# Nobody waits for an idle refresh, and it gives way to a request, so it gets the
+# time a large fetch over a slow network needs: one cut short starts over.
+IDLE_REFRESH_LIMIT = 300
 IDLE_REFRESH_COUNT = 2
 # How long a stopped git may take to remove its own lock files before it is killed.
 GIT_STOP_GRACE = 3
