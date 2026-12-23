@@ -56,14 +56,25 @@ class Timeout(HomeCase):
         item, = [e for e in map(json.loads, lines) if e["event"] == "item"]
         return item
 
-    def test_a_credited_cause_names_itself_in_the_reply_and_the_note(self):
+    def test_a_credited_cause_is_named_without_figures_or_program_names(self):
         self.once(CREDITED)
-        self.assertEqual(self.reply(), "**Não consegui responder a tempo.** Falta memória para o agente trabalhar no "
-                                       "ritmo normal. Me chame de novo em alguns minutos.")
-        self.assertEqual(self.done()["note"], "timed out (slow_memory)")
-        item = self.item()
-        self.assertEqual((item["cause"], item["slow"], item["note"]),
-                         ("slow_memory", ["slow_memory"], "timed out (slow_memory)"))
+        with self.subTest("the reply and the note name the cause"):
+            self.assertEqual(self.reply(), "**Não consegui responder a tempo.** Falta memória para o agente trabalhar "
+                                           "no ritmo normal. Me chame de novo em alguns minutos.")
+            self.assertEqual(self.done()["note"], "timed out (slow_memory)")
+            item = self.item()
+            self.assertEqual((item["cause"], item["slow"], item["note"]),
+                             ("slow_memory", ["slow_memory"], "timed out (slow_memory)"))
+        with self.subTest("no figure or program name leaves through the thread or the settlement"):
+            presence = [r for r in self.fake.seen() if r["path"].startswith("/v1/agents/presence/")]
+            # The fixture did reach the owner's channel, so its absence elsewhere means something.
+            self.assertTrue(any(PROGRAM in (r["body"].get("message") or "") for r in presence))
+            public = [r for r in self.fake.seen() if not r["path"].startswith("/v1/agents/presence/")]
+            self.assertTrue(any(r["path"] == "/v1/agents/inbox/complete" for r in public))
+            for r in public:
+                text = json.dumps(r["body"], ensure_ascii=False) if r["body"] is not None else ""
+                for marker in (PROGRAM, "GB", "Memória", "swap"):
+                    self.assertNotIn(marker, text, f"{r['method']} {r['path']}")
 
     def test_the_reply_follows_the_writing_language(self):
         self.fake.language = "en"
@@ -89,18 +100,6 @@ class Timeout(HomeCase):
         self.once(CREDITED)
         self.assertIn("grande demais", self.reply())
         self.assertEqual(self.done()["note"], inbox.TOO_LARGE_NOTE)
-
-    def test_no_figure_or_program_name_leaves_through_the_thread_or_the_settlement(self):
-        self.once(CREDITED)
-        presence = [r for r in self.fake.seen() if r["path"].startswith("/v1/agents/presence/")]
-        # The fixture did reach the owner's channel, so its absence elsewhere means something.
-        self.assertTrue(any(PROGRAM in (r["body"].get("message") or "") for r in presence))
-        public = [r for r in self.fake.seen() if not r["path"].startswith("/v1/agents/presence/")]
-        self.assertTrue(any(r["path"] == "/v1/agents/inbox/complete" for r in public))
-        for r in public:
-            text = json.dumps(r["body"], ensure_ascii=False) if r["body"] is not None else ""
-            for marker in (PROGRAM, "GB", "Memória", "swap"):
-                self.assertNotIn(marker, text, f"{r['method']} {r['path']}")
 
 
 class Copy(HomeCase):

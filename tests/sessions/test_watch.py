@@ -1527,12 +1527,17 @@ class Process(ProcessCase):
         self.assertEqual(self.state().get("endedBy"), "session_end")
 
     def test_an_older_server_gets_no_new_steps(self):
+        # Only that a repeat comes matters here, so this test's copy of the hook shortens the wait for it.
+        hook = self.code / "unio_sessions" / "hook.py"
+        source = hook.read_text(encoding="utf-8")
+        self.assertIn("PRESENCE_SPACING = 11", source)
+        hook.write_text(source.replace("PRESENCE_SPACING = 11", "PRESENCE_SPACING = 1"), encoding="utf-8")
         self.api.sessions_status = 403
         self.main.prompt(time.time())
         self.main.call(time.time(), tools=[("t1", "Bash", {"command": "pnpm test"})])
         claude = self.claude()
         self.watcher(claude)
-        # The same state twice: the hook sends the repeat once 11 s have passed.
+        # The same state twice: the first send and its repeat.
         self.wait_for(lambda: len(self.bodies()) >= 2, 30, "presence stopped")
         self.assertEqual(len(self.api.session_calls()), 1)
         self.assertEqual({b.get("step") for b in self.bodies()}, {None})

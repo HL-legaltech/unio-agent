@@ -27,6 +27,7 @@ import io
 import json
 import os
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,14 @@ def me_body(org, purpose):
     }}
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer also looks up the address's host name, which no test
+        # reads and which can stall for many seconds on macOS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class FakeApi:
     """GET /v1/agents/me on 127.0.0.1, answering by bearer token, and for a
     runner token the empty inbox and the presence a running unio-inbox calls.
@@ -129,7 +138,7 @@ class FakeApi:
 
             do_GET = do_POST = do_PUT = do_DELETE = answer
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = LoopbackServer(("127.0.0.1", 0), Handler)
         self.url = "http://127.0.0.1:%d/v1" % self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()

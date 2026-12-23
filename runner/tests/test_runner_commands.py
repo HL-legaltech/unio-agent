@@ -364,7 +364,9 @@ class Commands(unittest.TestCase):
             with open(log, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"at": "t1", "event": "claimed"}) + "\n")
 
-        with self.box.inside(), captured() as out, mock.patch.object(ur.time, "sleep", nap):
+        # The runner's own clock only: subprocess calls time.sleep too, while a child is slow to exit.
+        clock = mock.Mock(wraps=ur.time, sleep=nap)
+        with self.box.inside(), captured() as out, mock.patch.object(ur, "time", clock):
             self.assertEqual(ur.main(["logs", "-f", "-n", "1"]), 0)
         self.assertEqual(out.getvalue().splitlines()[:2], ["t0 poll", "t1 claimed"])
 
