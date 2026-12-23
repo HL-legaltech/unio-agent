@@ -930,7 +930,9 @@ if [ "$(uname -s)" = Darwin ]; then
   # A Mac has a screen whenever the session is not over SSH.
   opened; check "browser: on macOS the page opens with or without DISPLAY"
 else
-  ! opened; check "browser: without a display, no browser is started"
+  # connect opens the browser before its first poll, and slow_down held the
+  # approval back for more than 5 s: one would have written the log by now.
+  [ ! -s "$tmp/browser.log" ]; check "browser: without a display, no browser is started"
 fi
 
 home browser-refused
