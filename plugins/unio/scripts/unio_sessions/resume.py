@@ -8,7 +8,8 @@ session by its id, resumed in the folder it started in.
                                   while no other session starts with them
 
 The session hook keeps each session's bound task (with the tasks it worked on
-before, and the follow-ups it filed) in the sessions folder as <session id>.json;
+before, and the follow-ups it filed) as <session id>.json in the sessions folder,
+and for a moment only in the runtime folder, before its copy reaches the disk;
 the transcript in ~/.claude/projects (or CLAUDE_CONFIG_DIR) says which folder
 the session started in, which is where `claude --resume` must run. A key, a
 task id or a Unio task link all work. A session id is looked up among the
@@ -99,12 +100,25 @@ def sessions_named(arg):
     return sorted(found.values(), key=lambda s: -s["at"])
 
 
+def binding_files():
+    """Each session's binding, the newer copy where two folders hold one."""
+    newest = {}
+    for folder in (system.runtime_dir(), system.state_dir()):
+        for entry in folder.iterdir() if folder and folder.is_dir() else []:
+            if not SESSION_FILE.match(entry.name):
+                continue
+            try:
+                at = entry.stat().st_mtime_ns
+            except OSError:
+                continue
+            if entry.name not in newest or at > newest[entry.name][0]:
+                newest[entry.name] = (at, entry)
+    return [entry for _, entry in newest.values()]
+
+
 def sessions_for(ref):
     found = []
-    state = system.state_dir()
-    for entry in state.iterdir() if state.is_dir() else []:
-        if not SESSION_FILE.match(entry.name):
-            continue
+    for entry in binding_files():
         try:
             data = json.loads(entry.read_text())
         except (OSError, ValueError):

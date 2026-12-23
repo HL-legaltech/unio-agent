@@ -32,7 +32,7 @@ server=
 trap 'if [ -n "$server" ]; then kill "$server" 2>/dev/null; fi; rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM HUP
 
-unset CLAUDECODE CLAUDE_CONFIG_DIR CLAUDE_PROJECT_DIR UNIO_INBOX_RUN XDG_STATE_HOME
+unset CLAUDECODE CLAUDE_CONFIG_DIR CLAUDE_PROJECT_DIR UNIO_INBOX_RUN XDG_STATE_HOME XDG_RUNTIME_DIR
 # No browser opens unless a check asks for one, and then only the fake below.
 unset DISPLAY WAYLAND_DISPLAY SSH_CONNECTION
 HOME=$tmp/home

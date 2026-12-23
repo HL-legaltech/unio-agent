@@ -184,6 +184,8 @@ def main():
             sessions_dir = os.path.join(root, "localappdata", "unio", "sessions")
         else:
             env["XDG_STATE_HOME"] = os.path.join(root, "state")
+            # Else the session's short-lived files go to the person's own folder.
+            env.pop("XDG_RUNTIME_DIR", None)
             sessions_dir = os.path.join(root, "state", "unio", "sessions")
 
         sh = posix_shell()

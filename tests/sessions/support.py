@@ -24,6 +24,10 @@ sys.path.insert(0, str(HERE))
 
 from unio_sessions import system  # noqa: E402
 
+# Tests that call the package in this process never reach the person's own
+# runtime folder; base_env's processes get one only when a test gives it.
+os.environ.pop("XDG_RUNTIME_DIR", None)
+
 WINDOWS = system.WINDOWS
 # Loaded CI machines are slow to start processes; waits end early once their
 # condition holds.

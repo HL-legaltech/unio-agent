@@ -36,12 +36,13 @@ state, and not a fresh start or /clear) is adopted at the end of its files
 and says `countedSince`: reading gigabytes of history cold would take hours
 here.
 
-State, with each file's cursor, lives in <session>.watch.json beside the
-hook's files. On Linux and macOS it re-execs itself when one of its package's
-files changes and compiles (a plugin loaded from a folder being edited);
-Windows has no exec that keeps the process and its lock, and an installed
-plugin's files never change in place. Never prints; every failure is recorded
-in the state and retried.
+State, with each file's cursor, lives in <session>.watch.json in the sessions
+folder on disk, beside the lock (hook.py says which files live in memory).
+On Linux and macOS it re-execs itself when one of its package's files changes
+and compiles (a plugin loaded from a folder being edited); Windows has no exec
+that keeps the process and its lock, and an installed plugin's files never
+change in place. Never prints; every failure is recorded in the state and
+retried.
 """
 import argparse
 import json
@@ -1256,7 +1257,6 @@ class Watcher:
         self.args, self.hook, self.session = args, hook, args.session
         self.argv = list(argv)
         self.state_path = hook.STATE / f"{args.session}.watch.json"
-        self.binding_path = hook.STATE / f"{args.session}.json"
         self.stop = False
         # Liveness checks failed in a row: one ps that times out on a loaded
         # Mac must not end a session whose Claude Code still runs.
@@ -1311,6 +1311,7 @@ class Watcher:
                 p.pop("want")
                 p["seq"] = int(p.get("seq") or 0) + 1
                 hook.write_presence(self.session, p)
+            hook.drop_old_presence(self.session)
 
     def load(self):
         try:
@@ -1377,8 +1378,9 @@ class Watcher:
         return put_session(api, secret, session_id, body)
 
     def binding(self):
+        path = self.hook.binding_file(self.session)
         try:
-            st = self.binding_path.stat()
+            st = path.stat()
             stamp_ = (st.st_mtime_ns, st.st_size)
         except OSError:
             self.task = None
@@ -1386,7 +1388,7 @@ class Watcher:
         if stamp_ != self.binding_stamp:
             self.binding_stamp = stamp_
             try:
-                self.task = (json.loads(self.binding_path.read_text()).get("task") or {}).get("id") or None
+                self.task = (json.loads(path.read_text()).get("task") or {}).get("id") or None
             except (OSError, ValueError, AttributeError):
                 self.task = None
         return self.task
@@ -1524,7 +1526,7 @@ def main(argv):
     if not re.fullmatch(r"[A-Za-z0-9._-]+", args.session) or os.environ.get("UNIO_INBOX_RUN"):
         return 0
     hook = load_hook()
-    with hook.Locked(args.session, wait=0, name="watch") as free:
+    with hook.Locked(args.session, wait=0, name="watch", folder=hook.STATE) as free:
         if not free:
             return 0
         lower_priority()

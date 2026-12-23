@@ -39,6 +39,21 @@ with the same names and shapes as the hand-made hook these files replace, so a
 session it already watches is never watched twice. The task is kept by UUID as
 well as by key, because a key changes when the task changes team. Never blocks
 or fails a turn: any error exits 0 silently.
+
+A rename over an existing file waits for a busy disk (on ext4 the kernel first
+flushes the new file's data: 1 s and more under load), so the hook makes none
+there. Where the system has a runtime folder in memory (system.runtime_dir),
+these live in it:
+
+  <id>.presence.json and the presence, send, bind and copy locks: worth
+  nothing after a reboot
+
+  <id>.json, the binding, which must survive one: written there first, then
+  copied to the sessions folder by a detached process. The newer copy counts.
+
+<id>.watch.json and <id>.watch.lock stay in the sessions folder: only the
+detached watcher writes the first, and every version must agree on the lock.
+Without a runtime folder everything stays in the sessions folder.
 """
 import json
 import os
@@ -67,6 +82,8 @@ PRESENCE_SPACING = 11
 PRESENCE_TIMEOUT = 3
 # A send holds its turn for at most two PUTs.
 SEND_WAIT = 2 * PRESENCE_TIMEOUT + 2
+# One copy of a binding waits for the one before it, however slow the disk.
+COPY_WAIT = 120
 
 # Status values (names or categories) that mean work on a task begins now.
 STARTED = {"in_progress", "started", "in progress", "em andamento"}
@@ -99,18 +116,66 @@ def write_json(path, data):
     system.replace(tmp, path)
 
 
-def load(session):
-    path = STATE / f"{session}.json"
-    try:
-        return path, json.loads(path.read_text())
-    except Exception:
-        return path, {}
-
-
-def save(path, data):
+def short_lived():
+    """The folder of what need not survive a reboot."""
+    folder = system.runtime_dir()
+    if folder:
+        return folder
     STATE.mkdir(parents=True, exist_ok=True)
+    return STATE
+
+
+def modified(path):
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def binding_file(session):
+    """The newer copy of the session's binding; the runtime folder's when both
+    are the same."""
+    kept = STATE / f"{session}.json"
+    folder = system.runtime_dir()
+    recent = folder and folder / f"{session}.json"
+    return recent if recent and modified(recent) and modified(recent) >= modified(kept) else kept
+
+
+def load(session):
+    try:
+        return json.loads(binding_file(session).read_text())
+    except Exception:
+        return {}
+
+
+def save(session, data):
     data["updated_at"] = int(time.time())
-    write_json(path, data)
+    folder = short_lived()
+    write_json(folder / f"{session}.json", data)
+    if folder != STATE:
+        system.detach(["-I", str(ENTRY), "keep-binding", session])
+
+
+def keep_binding(session):
+    """The detached half of save(): the binding to the sessions folder, under
+    the time it was written at, so a copy that lands late never passes for
+    newer than a binding saved meanwhile."""
+    folder = system.runtime_dir()
+    if not folder:
+        return
+    with Locked(session, wait=COPY_WAIT, name="copy") as ok:
+        if not ok:
+            return
+        kept = STATE / f"{session}.json"
+        with open(folder / f"{session}.json", "rb") as f:
+            written, data = os.fstat(f.fileno()).st_mtime_ns, f.read()
+        if modified(kept) > written or modified(kept) == written and kept.read_bytes() == data:
+            return
+        STATE.mkdir(parents=True, exist_ok=True)
+        tmp = kept.with_name(f"{kept.name}.{os.getpid()}.tmp")
+        tmp.write_bytes(data)
+        os.utime(tmp, ns=(written, written))
+        system.replace(tmp, kept)
 
 
 def result_text(response):
@@ -160,13 +225,13 @@ def bind(data, session):
 
 
 def bind_locked(data, session, event):
-    path, state = load(session)
+    state = load(session)
 
     if event == "UserPromptSubmit":
         m = LINK.search(data.get("prompt") or "")
         if m:
             state["candidate"] = m.group(1).upper()
-            save(path, state)
+            save(session, state)
         return
 
     tool = data.get("tool_name", "")
@@ -192,20 +257,21 @@ def bind_locked(data, session, event):
         state["task"] = task  # same task, new key or url after a team or title change
     else:
         return
-    save(path, state)
+    save(session, state)
 
 
 class Locked:
-    """An exclusive lock on one of the session's lock files, given up after `wait` seconds."""
+    """An exclusive lock on one of the session's lock files, given up after
+    `wait` seconds. `folder` is for a lock other versions take too."""
 
-    def __init__(self, session, wait, name="presence"):
-        self.path = STATE / f"{session}.{name}.lock"
+    def __init__(self, session, wait, name="presence", folder=None):
+        self.path = (folder or short_lived()) / f"{session}.{name}.lock"
         self.wait = wait
         self.file = None
         self.held = False
 
     def __enter__(self):
-        STATE.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.file = open(self.path, "a")
         deadline = time.monotonic() + self.wait
         while True:
@@ -222,30 +288,66 @@ class Locked:
         self.file.close()
 
 
-def presence_file(session):
-    return STATE / f"{session}.presence.json"
-
-
 def read_presence(session):
-    try:
-        data = json.loads(presence_file(session).read_text())
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    """From the sessions folder when the runtime folder has none: a session
+    from before the update, or one whose runtime folder came later."""
+    name = f"{session}.presence.json"
+    for folder in (system.runtime_dir(), STATE):
+        try:
+            data = json.loads((folder / name).read_text()) if folder else None
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
 
 
 def write_presence(session, data):
-    write_json(presence_file(session), data)
+    write_json(short_lived() / f"{session}.presence.json", data)
+
+
+def old_presence(session):
+    """The presence a version before 1.5.1 left in the sessions folder, or
+    None once nothing there is left behind."""
+    path = STATE / f"{session}.presence.json"
+    return path if system.runtime_dir() and path.is_file() else None
+
+
+def end_old_presence(session):
+    """A watcher from before 1.5.1, still running in a session that has since
+    loaded this version, sees an end only in the sessions folder."""
+    path = old_presence(session)
+    if not path:
+        return
+    with Locked(session, wait=2, folder=STATE) as ok:
+        if not ok:
+            return
+        p = json.loads(path.read_text())
+        if (p.get("want") or {}).get("state") != "ended":
+            p.update(want={"state": "ended"}, seq=int(p.get("seq") or 0) + 1, requestedAt=time.time())
+            write_json(path, p)
+
+
+def drop_old_presence(session):
+    """For this version's watcher, which has taken the old one over: an old
+    `ended` must not come back should the runtime folder go away."""
+    path = old_presence(session)
+    if path:
+        write_presence(session, read_presence(session))
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def wanted(data, session):
     """The state this event reports, or None when it reports nothing."""
     event = data.get("hook_event_name", "")
-    task = (load(session)[1].get("task") or {}).get("id") or None
     if event in ("SessionStart", "Stop"):
         return {"state": "idle"}
     if event == "SessionEnd":
         return {"state": "ended"}
+    task = (load(session).get("task") or {}).get("id") or None
     if event == "PostToolUse" and str(data.get("tool_name", "")).startswith(UNIO_TOOLS):
         return {"state": "working", "taskId": task}
     if event == "UserPromptSubmit" and task:
@@ -313,7 +415,7 @@ def start_watcher(data, session):
     found = claude_process()
     if not found:
         return False
-    with Locked(session, wait=0, name="watch") as free:
+    with Locked(session, wait=0, name="watch", folder=STATE) as free:
         if not free:
             return True
     args = ["-I", str(ENTRY), "watch", "--session", session, "--pid", str(found[0]), "--pid-start", found[1],
@@ -401,6 +503,11 @@ def send_presence(session, seq):
                 return
             p.update(sent=want, sentAt=time.time())
             write_presence(session, p)
+        if want.get("state") == "ended":
+            try:
+                end_old_presence(session)
+            except Exception:
+                pass
         record(session, deliver(session, want), seq)
 
 
@@ -424,12 +531,13 @@ def forget_old_files():
     """Sessions older than 30 days are of no use to anyone. A watcher's lock
     is open, and Windows refuses to delete it."""
     cutoff = time.time() - 30 * 86400
-    for f in [*STATE.glob("*.json"), *STATE.glob("*.lock")]:
-        try:
-            if f.stat().st_mtime < cutoff:
-                f.unlink()
-        except OSError:
-            pass
+    for folder in {STATE, system.runtime_dir() or STATE}:
+        for f in [*folder.glob("*.json"), *folder.glob("*.lock")]:
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()
+            except OSError:
+                pass
 
 
 def main(stdin):
@@ -444,7 +552,18 @@ def main(stdin):
                     step(data, session)
                 except Exception:
                     pass
-        forget_old_files()
+        # Claude Code waits for SessionEnd alone, and this reads a whole folder.
+        if data.get("hook_event_name") != "SessionEnd":
+            forget_old_files()
+    except Exception:
+        pass
+    return 0
+
+
+def main_keep(argv):
+    try:
+        if len(argv) == 1 and SESSION_ID.fullmatch(argv[0]):
+            keep_binding(argv[0])
     except Exception:
         pass
     return 0

@@ -4,6 +4,7 @@ Claude Code's hooks; bin/unio and bin/unio.cmd run it for `unio resume`.
     sessions.py hook                      one hook event, as JSON on stdin
     sessions.py watch --session <id> ...  the session's watcher (detached)
     sessions.py send-presence <id> <seq>  one presence report (detached)
+    sessions.py keep-binding <id>         a binding copied to disk (detached)
     sessions.py resume <task|id> [--list|--print]
 
 It runs under python -I, which leaves this folder off sys.path, so it puts it
@@ -34,6 +35,9 @@ def main(argv):
         if command == "send-presence":
             from unio_sessions import hook
             return hook.main_send(rest)
+        if command == "keep-binding":
+            from unio_sessions import hook
+            return hook.main_keep(rest)
         if command == "watch":
             from unio_sessions import watch
             return watch.main(rest)
