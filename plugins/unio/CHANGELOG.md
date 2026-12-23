@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.0
+
+- Num workspace com o GitHub conectado, o agente acompanha cada pull request pelo próprio Unio: se está aberto ou foi aceito, quais verificações falharam e se a revisão aprovou. Funciona igual em qualquer computador.
+- Sem o GitHub conectado, o agente continua lendo o pull request direto do GitHub.
+
 ## 1.5.1
 
 - No Linux, encerrar uma sessão não espera mais por um disco ocupado: o status da sessão passa pela memória, e só o vínculo com a tarefa vai para o disco, em segundo plano.

@@ -2,12 +2,12 @@
 name: unio
 description: Track engineering work in Unio, the team's task tracker, through the `unio` MCP tools, acting as the workspace's agent. Use in the top-level session at the start of substantive work (the user pastes a Unio task link or a key such as ABC-12, or asks to build, fix, investigate, migrate or ship something that will become a commit or pull request), whenever the work changes phase (plan settled, pull request opened, review round, merged, deployed, blocked), when a new topic deserves its own task, when work is larger than one task and should be planned as a project with milestones, and whenever the user mentions Unio, a task (tarefa), a ticket, a card, a project (projeto) or a milestone (marco).
 metadata:
-  version: "1.5"
+  version: "1.6"
 ---
 
 # Track the work in Unio
 
-This is version 1.5 of the Unio skill.
+This is version 1.6 of the Unio skill.
 
 Every substantive session belongs to one Unio task, and that task reads at
 any moment like a precise record: what the work is, where it stands, what
@@ -284,12 +284,22 @@ wherever they differ from this skill.
 After opening it, post its comment (section 4), move the task to `review`,
 and follow it:
 
-- **Claude Code:** when `command -v unio-pr-watch` finds the watcher, run
-  `unio-pr-watch <owner/repo> <number>` under Monitor with
-  `timeout_ms: 3600000`, re-armed on every expiry. **Elsewhere,** or
-  without it: at the start of each turn while it is open, and before any
-  report or milestone comment, read `gh pr checks <number>` and
-  `gh pr view <number> --comments`.
+- **Read it from Unio.** At the start of each turn while it is open, and
+  before any report or milestone comment, call `get_task` and find it in
+  `pullRequests`: `state`, `checks`, `failingChecks`, `review`. `checks:
+  "none"` just after a push means no check has reported yet, not that they
+  passed.
+- **Not in the list?** Unio does not know it (GitHub is not connected, or
+  the key is missing, section 7); never report that as "no pull request".
+  Read `gh pr checks <number>` and `gh pr view <number>` instead. Without
+  `gh`, ask the user.
+- Unio holds no review text: read it with `gh pr view <number> --comments`
+  and, for a finding on a line, `gh api
+  repos/<owner>/<repo>/pulls/<number>/comments`.
+- **Claude Code,** optional: when `command -v unio-pr-watch` finds the
+  watcher, also run `unio-pr-watch <owner/repo> <number>` under Monitor
+  with `timeout_ms: 3600000`, re-armed on every expiry, to hear of a change
+  between turns.
 - **Failed check:** read its log (`gh run view <id> --log-failed`), fix,
   push.
 - **Review findings,** from people or bots: fix what is right, answer the
@@ -303,10 +313,12 @@ and follow it:
   and whenever the repository has no such rule, the merge is a **Do** item
   for a person (section 5).
 - **Merged is not live.** Confirm the deploy as the repository says (a
-  version endpoint, the deploy run), then post merged and live and move the
-  task to `done`. If anything is left for a person (a flag, a production
-  command, another release), the task stays `waiting` and the needs lead
-  that comment. Report a failed deploy on the task and in the chat.
+  version endpoint, the deploy run), at the start of each turn until it
+  settles, since Unio does not follow deploys. Then post merged and live
+  and move the task to `done`. If anything is left for a person (a flag, a
+  production command, another release), the task stays `waiting` and the
+  needs lead that comment. Report a failed deploy on the task and in the
+  chat.
 
 ## 9. File follow-ups instead of widening the task
 
