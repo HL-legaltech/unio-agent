@@ -98,6 +98,46 @@ class HomeCase(unittest.TestCase):
             (config / "repos.json").write_text(json.dumps(repos), encoding="utf-8")
         return config
 
+    def git(self, *args):
+        done = subprocess.run(["git", *args], capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL)
+        if done.returncode:
+            raise AssertionError(f"git {' '.join(args)}: {done.stderr}")
+        return done.stdout.strip()
+
+    def local_github(self, name):
+        """A repository of one commit that the runner's https://github.com/
+        address of `name` leads to, on this disk. Returns the commit."""
+        empty = self.tmp / "gitconfig"
+        empty.write_text("", encoding="utf-8")
+        github = self.tmp / "github"
+        os.environ.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="1",
+                          GIT_CONFIG_KEY_0=f"url.{github.as_uri()}/.insteadOf", GIT_CONFIG_VALUE_0=inbox.GITHUB,
+                          GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
+                          GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid")
+        origin = github / f"{name}.git"
+        self.git("init", "--quiet", "--bare", "-b", "main", str(origin))
+        self.git("clone", "--quiet", str(origin), str(self.tmp / "work" / name))
+        return self.push(name, "README.md", "api\n")
+
+    def push(self, name, file, text):
+        """One more commit on `name`'s main. Returns it."""
+        work = self.tmp / "work" / name
+        (work / file).write_bytes(text.encode("utf-8"))
+        self.git("-C", str(work), "add", file)
+        self.git("-C", str(work), "commit", "--quiet", "-m", f"change {file}")
+        self.git("-C", str(work), "push", "--quiet", "origin", "HEAD:main")
+        return self.git("-C", str(work), "rev-parse", "--short=7", "HEAD")
+
+    def slow_git(self):
+        """A git whose fetch and clone take a minute, as over a stalled network."""
+        script = self.tmp / "slow_git.py"
+        script.write_text("import subprocess, sys, time\n"
+                          "if {'fetch', 'clone'} & set(sys.argv):\n"
+                          "    time.sleep(60)\n"
+                          f"sys.exit(subprocess.run([{shutil.which('git')!r}, *sys.argv[1:]]).returncode)\n",
+                          encoding="utf-8")
+        return write_program(self.tmp / "slow-bin", "git", script)
+
 
 class FakeUnio:
     """Unio's API as the runner calls it, served from a thread on 127.0.0.1.
@@ -435,21 +475,27 @@ result(content + "\n{\"outcome\":\"replied\",\"note\":\"answered the question\"}
 '''
 
 
-def write_fake_claude(folder, windows=None):
-    """The fake claude in `folder`, as a program PATH finds: a sh launcher
-    named claude on POSIX, claude.cmd on Windows, where a Python script
-    cannot run by its name. Returns the launcher's path."""
+def write_program(folder, name, script, windows=None):
+    """`script` in `folder` as a program called `name` that PATH finds: a sh
+    launcher on POSIX, a .cmd on Windows, where a Python script cannot run by
+    its name. Returns the launcher's path."""
     windows = os.name == "nt" if windows is None else windows
-    folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    script = folder / "fake_claude.py"
-    script.write_text(FAKE_CLAUDE.lstrip(), encoding="utf-8")
     if windows:
-        launcher = folder / "claude.cmd"
+        launcher = folder / f"{name}.cmd"
         launcher.write_bytes(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n'.encode("utf-8"))
     else:
-        launcher = folder / "claude"
+        launcher = folder / name
         launcher.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"$@\"\n",
                             encoding="utf-8")
         launcher.chmod(0o755)
     return launcher
+
+
+def write_fake_claude(folder, windows=None):
+    """The fake claude in `folder`, as a program PATH finds. Returns the launcher's path."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / "fake_claude.py"
+    script.write_text(FAKE_CLAUDE.lstrip(), encoding="utf-8")
+    return write_program(folder, "claude", script, windows)
