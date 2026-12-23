@@ -632,6 +632,31 @@ class SessionWatcher(HookCase):
         self.assertEqual(self.watch_state().get("endedBy"), "session_end")
         self.assertFalse(old.exists())
 
+    @unittest.skipIf(WINDOWS, "Windows has no runtime folder")
+    def test_the_watcher_copies_a_binding_whose_detached_copy_was_lost(self):
+        runtime = self.tmp / "run"
+        folder = runtime / "unio" / "sessions"
+        for path in (runtime, runtime / "unio", folder):
+            path.mkdir(mode=0o700)
+        # Written to the runtime folder alone, as when keep-binding was killed.
+        recent, kept = folder / f"{self.session}.json", self.sessions / f"{self.session}.json"
+        # A folder in the copy's place makes the rename fail, as a full disk would.
+        (kept / "in-the-way").mkdir(parents=True)
+        recent.write_text(json.dumps({"task": {"id": self.task, "key": "DEV-101"}}))
+        self.write({"type": "user", "timestamp": self.at(5), "origin": {"kind": "human"},
+                    "message": {"role": "user", "content": "go"}})
+        proc, _ = self.start_claude("SessionStart", XDG_RUNTIME_DIR=str(runtime))
+        wait_for(self, lambda: any(b.get("taskId") == self.task for b in self.bodies()), 10,
+                 "a copy that fails stopped the reports")
+        self.assertTrue(kept.is_dir())
+        (kept / "in-the-way").rmdir()
+        kept.rmdir()
+        wait_for(self, lambda: self.binding().get("task"), 10, "the copy was never tried again")
+        self.assertEqual(self.binding()["task"]["key"], "DEV-101")
+        self.assertEqual(kept.stat().st_mtime_ns, recent.stat().st_mtime_ns)
+        self.event(proc, "SessionEnd", reason="prompt_input_exit")
+        wait_for(self, lambda: not self.watchers(), 10, "the watcher outlived its session")
+
     def test_a_dead_claude_code_ends_the_session(self):
         self.write({"type": "user", "timestamp": self.at(5), "origin": {"kind": "human"},
                     "message": {"role": "user", "content": "go"}})
