@@ -7078,13 +7078,15 @@ class Runner:
     def locked_poll(self, once=False):
         """The poll's listed count, None when the inbox could not be read, or BUSY
         when another poll (the service, or a manual --once) holds the lock."""
+        # Before anything that can fail or find the lock taken: kept, they would
+        # have serve() poll again at once, without a pause, for as long as that lasts.
+        self.gave_way, self.idle_since = False, None
         self.state.ensure()
         with file_lock(self.state.lock_file) as held:
             if not held:
                 return BUSY
             self.presence.start()
             self.state.sweep()
-            self.gave_way, self.idle_since = False, None
             listed = self.poll()
             self.finish_clones()
             if once:

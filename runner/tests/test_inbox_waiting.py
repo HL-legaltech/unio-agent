@@ -346,6 +346,30 @@ class GivesWay(Waiting):
         runner.idle_since -= 60
         self.assertEqual(runner.next_wait(), 0)
 
+    def due_at_once(self):
+        """A runner whose last empty poll is older than the interval, and which gave way since."""
+        runner = self.runner()
+        runner.locked_poll()
+        runner.idle_since -= 60
+        runner.gave_way = True
+        self.assertEqual(runner.next_wait(), 0)
+        return runner
+
+    def test_a_poll_another_holds_back_waits_the_interval(self):
+        runner = self.due_at_once()
+        with inbox.file_lock(runner.state.lock_file) as held:
+            self.assertTrue(held)
+            self.assertIs(runner.locked_poll(), inbox.BUSY)
+        self.assertEqual(runner.next_wait(), runner.cfg.interval)
+
+    def test_a_poll_that_fails_early_waits_the_interval(self):
+        for step in ("ensure", "sweep"):
+            with self.subTest(step):
+                runner = self.due_at_once()
+                with mock.patch.object(runner.state, step, side_effect=OSError(28, "No space left on device")):
+                    self.assertRaises(OSError, runner.locked_poll)
+                self.assertEqual(runner.next_wait(), runner.cfg.interval)
+
 
 class WaitMs(Waiting):
     def test_every_answer_says_how_long_it_was_waited_for(self):
