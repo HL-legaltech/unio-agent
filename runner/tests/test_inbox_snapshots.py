@@ -164,6 +164,37 @@ class Snapshots(HomeCase):
         self.assertEqual((snap["commit"], snap["stale"]), (self.sha, True))
         self.assertEqual((path / "README.md").read_text(encoding="utf-8"), "api\n")
 
+    def killed_in_checkout(self):
+        """(a Snapshots, its copy as a runner killed during a checkout leaves
+        it: files of two commits, under a stamp still fresh)."""
+        snapshots, path = self.snapshots()
+        (path / "README.md").write_text("half\n", encoding="utf-8")
+        (path / ".git" / "unio-inbox-checkout").touch()
+        self.age(path, 8)
+        return snapshots, path
+
+    def test_a_fresh_copy_a_kill_left_half_way_is_refreshed_first(self):
+        snapshots, path = self.killed_in_checkout()
+        new = self.push("octo-org/api", "notes.md", "second\n")
+        snap, = self.refresh(snapshots)
+        self.assertEqual((snap["commit"], snap.get("stale")), (new, None))
+        self.assertEqual((path / "README.md").read_text(encoding="utf-8"), "api\n")
+        self.assertFalse((path / ".git" / "unio-inbox-checkout").exists())
+
+    def test_a_fresh_copy_a_kill_left_half_way_is_restored_without_the_network(self):
+        snapshots, path = self.killed_in_checkout()
+        snapshots.cfg.git = str(self.slow_git())
+        snap, = self.refresh(snapshots, limit=1)
+        self.assertEqual((snap["commit"], snap["stale"]), (self.sha, True))
+        self.assertIsNotNone(snap["refreshedAt"])
+        self.assertEqual((path / "README.md").read_text(encoding="utf-8"), "api\n")
+
+    def test_a_copy_a_kill_left_half_way_is_overdue(self):
+        self.profile(repos={"ABC": ["octo-org/api"]})
+        snapshots, path = self.killed_in_checkout()
+        self.age(path, 0)
+        self.assertEqual(snapshots.overdue(), ["octo-org/api"])
+
     def test_a_lock_a_killed_git_left_does_not_hold_the_copy_back(self):
         snapshots, path = self.snapshots()
         new = self.push("octo-org/api", "notes.md", "second\n")
