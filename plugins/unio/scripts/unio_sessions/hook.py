@@ -118,9 +118,10 @@ def write_json(path, data):
 
 
 def short_lived():
-    """The folder of what need not survive a reboot."""
+    """The folder to write what need not survive a reboot in. A full one is
+    only read: what it holds is still the session's."""
     folder = system.runtime_dir()
-    if folder:
+    if folder and system.has_room(folder):
         return folder
     STATE.mkdir(parents=True, exist_ok=True)
     return STATE
@@ -311,14 +312,23 @@ def read_presence(session):
 
 
 def write_presence(session, data):
-    write_json(short_lived() / f"{session}.presence.json", data)
+    name = f"{session}.presence.json"
+    folder, runtime = short_lived(), system.runtime_dir()
+    write_json(folder / name, data)
+    if runtime and folder != runtime:
+        # The runtime folder was full. Its older copy is read first, so an
+        # `ended` left there would end the session again.
+        try:
+            (runtime / name).unlink()
+        except OSError:
+            pass
 
 
 def old_presence(session):
     """The presence a version before 1.5.1 left in the sessions folder, or
     None once nothing there is left behind."""
     path = STATE / f"{session}.presence.json"
-    return path if system.runtime_dir() and path.is_file() else None
+    return path if short_lived() != STATE and path.is_file() else None
 
 
 def end_old_presence(session):
