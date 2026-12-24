@@ -1263,7 +1263,7 @@ class Watcher:
         self.missed = 0
         self.code = code_stamp()
         self.code_refused = None
-        self.task, self.binding_stamp = None, None
+        self.task, self.binding_stamp, self.binding_kept = None, None, None
         now = time.time()
         saved = self.load()
         main = args.transcript or (saved or {}).get("transcript") or self.find_transcript()
@@ -1393,6 +1393,21 @@ class Watcher:
                 self.task = None
         return self.task
 
+    def keep_binding(self):
+        """Copies the binding to disk again when the hook's detached copy was
+        killed or failed: nothing else would before the next save, and a reboot
+        would lose it. That copy still running holds the lock, so this never
+        waits for it."""
+        hook, folder = self.hook, system.runtime_dir()
+        written = hook.modified(folder / f"{self.session}.json") if folder else 0
+        if not written or written == self.binding_kept:
+            return
+        try:
+            if hook.keep_binding(self.session, wait=0):
+                self.binding_kept = written
+        except OSError:
+            pass
+
     def alive(self):
         return system.start_time(self.args.pid) == self.args.pid_start
 
@@ -1451,6 +1466,8 @@ class Watcher:
     def tick(self):
         now = time.time()
         self.maybe_reexec()
+        # Before the end is looked for, so the session's last tick copies too.
+        self.keep_binding()
         if self.model.main_path is None and now - self.model.listed_at >= TIMES["list"]:
             self.model.listed_at = now
             found = self.find_transcript()

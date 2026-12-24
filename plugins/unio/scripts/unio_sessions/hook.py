@@ -49,7 +49,8 @@ these live in it:
   nothing after a reboot
 
   <id>.json, the binding, which must survive one: written there first, then
-  copied to the sessions folder by a detached process. The newer copy counts.
+  copied to the sessions folder by a detached process, and by the watcher
+  when that one failed. The newer copy counts.
 
 <id>.watch.json and <id>.watch.lock stay in the sessions folder: only the
 detached watcher writes the first, and every version must agree on the lock.
@@ -156,26 +157,28 @@ def save(session, data):
         system.detach(["-I", str(ENTRY), "keep-binding", session])
 
 
-def keep_binding(session):
+def keep_binding(session, wait=COPY_WAIT):
     """The detached half of save(): the binding to the sessions folder, under
     the time it was written at, so a copy that lands late never passes for
-    newer than a binding saved meanwhile."""
+    newer than a binding saved meanwhile. False when another copy held the
+    lock past `wait`."""
     folder = system.runtime_dir()
     if not folder:
-        return
-    with Locked(session, wait=COPY_WAIT, name="copy") as ok:
+        return True
+    with Locked(session, wait=wait, name="copy") as ok:
         if not ok:
-            return
+            return False
         kept = STATE / f"{session}.json"
         with open(folder / f"{session}.json", "rb") as f:
             written, data = os.fstat(f.fileno()).st_mtime_ns, f.read()
         if modified(kept) > written or modified(kept) == written and kept.read_bytes() == data:
-            return
+            return True
         STATE.mkdir(parents=True, exist_ok=True)
         tmp = kept.with_name(f"{kept.name}.{os.getpid()}.tmp")
         tmp.write_bytes(data)
         os.utime(tmp, ns=(written, written))
         system.replace(tmp, kept)
+    return True
 
 
 def result_text(response):
