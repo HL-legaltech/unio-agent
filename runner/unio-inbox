@@ -32,8 +32,9 @@ A responder protocol holding the workspace marker gets the agent's teams and
 their repositories written in for each run.
 
 A person's request comes before the work nobody waits for: a review, a needs
-check, a needs pass or an idle refresh of the snapshots stops when one arrives,
-keeps its place, and runs to its end after three such stops in a row.
+check, a needs pass or an idle refresh of the snapshots stops when one arrives
+and keeps its place. After three such stops in a row it runs to its end, except
+the refresh, which always stops.
 
 The runner tells Unio what it is doing (idle, the item and step it works on,
 or the problem that holds it), so the workspace sees it on the agent's page.
@@ -271,8 +272,9 @@ IDLE_REFRESH_LIMIT = 300
 IDLE_REFRESH_COUNT = 2
 # How long a stopped git may take to remove its own lock files before it is killed.
 GIT_STOP_GRACE = 3
-# A lock file this old in a copy was left by a git that was killed; git's own live for moments.
-STALE_LOCK = 60
+# A lock file or half a pack this old in a copy was left by a git that was stopped:
+# no other git of the runner works there when it looks.
+STALE_LEFTOVER = 60
 # Seconds between two looks at the inbox while the runner does work nobody waits for.
 WAITING_CHECK = 5
 # A review, a check or a needs pass cut short this many times in a row runs to its end.
@@ -3430,8 +3432,12 @@ class Snapshots:
         # Name -> when an idle refresh last tried it, so one that keeps failing waits its turn.
         self.tried = {}
 
-    def for_team(self, identifier, h, clone_limit=CLONE_LIMIT, on_wait=None):
-        return self.refresh(self.cfg.repos_for(identifier), h, REFRESH_LIMIT, clone_limit, on_wait=on_wait)
+    def for_team(self, identifier, h, clone_limit=CLONE_LIMIT, on_wait=None, skip=()):
+        names = [name for name in self.cfg.repos_for(identifier) if name not in skip]
+        return self.refresh(names, h, REFRESH_LIMIT, clone_limit, on_wait=on_wait)
+
+    def cloned(self, name):
+        return (self.path(name) / ".git").is_dir()
 
     def refresh(self, names, h, limit, clone_limit, after=REPO_REFRESH, cancel=None, on_wait=None):
         """The snapshots of `names`, those older than `after` refreshed side by
@@ -3464,7 +3470,7 @@ class Snapshots:
         due = []
         for name in self.cfg.all_repos().values():
             path = self.path(name)
-            if not (path / ".git").is_dir():
+            if not self.cloned(name):
                 continue
             seen = max(self._refreshed(path) or 0, self.tried.get(name, 0))
             if now - seen >= IDLE_REFRESH.total_seconds():
@@ -3571,7 +3577,7 @@ class Snapshots:
     def _refresh(self, path, limit):
         """Only the calls that use the network stop at `limit`: they leave the
         files as they were. The checkout after them runs to its end."""
-        self._remove_locks(path)
+        self._remove_leftovers(path)
         self._git(path, *self._network(), "fetch", "--prune", "--quiet", "origin", timeout=300, limit=limit)
         self._git(path, *self._network(), "remote", "set-head", "origin", "--auto", timeout=120, limit=limit)
         # A diff asks the remote, in one request, for every blob the checkout will need.
@@ -3596,14 +3602,15 @@ class Snapshots:
             self._checkout(path, "HEAD")
 
     @staticmethod
-    def _remove_locks(path):
-        """A git killed outright leaves its lock files, which would fail every
-        refresh of this copy from then on."""
+    def _remove_leftovers(path):
+        """A git stopped part way leaves its lock files, which would fail every
+        refresh of this copy from then on, and the pack it was receiving, which
+        git keeps for two weeks: one for each fetch cut on a slow network."""
         git = path / ".git"
-        for lock in [*git.glob("*.lock"), *(git / "refs").rglob("*.lock")]:
+        for left in [*git.glob("*.lock"), *(git / "refs").rglob("*.lock"), *(git / "objects" / "pack").glob("tmp_*")]:
             try:
-                if time.time() - lock.stat().st_mtime > STALE_LOCK:
-                    lock.unlink()
+                if time.time() - left.stat().st_mtime > STALE_LEFTOVER:
+                    left.unlink()
             except OSError:
                 pass
 
@@ -5706,13 +5713,18 @@ class Runner:
         return cap
 
     def over_budget(self, h, now):
-        """(until, detail) while the rolling caps hold the runner back, else None."""
-        runs = []
+        """(until, detail) while the rolling caps hold the runner back, else
+        None. A run cut short for a request costs what it cost, but is none of
+        the hour's: each answer would otherwise count twice."""
+        runs, hour = [], []
         for r in h.get("sessions") or []:
             at = parse_iso(r.get("at")) if isinstance(r, dict) else None
             if at and at > now - timedelta(hours=24):
                 runs.append((at, float(r.get("usd") or 0)))
+                if at > now - timedelta(hours=1) and not r.get("cut"):
+                    hour.append(at)
         runs.sort()
+        hour.sort()
         found = []
         spent = sum(usd for _, usd in runs)
         if runs and spent >= self.cfg.daily_budget:
@@ -5723,7 +5735,6 @@ class Runner:
                     found.append((at + timedelta(hours=24),
                                   f"{spent:.2f} USD in 24 h, cap {self.cfg.daily_budget:g}"))
                     break
-        hour = [at for at, _ in runs if at > now - timedelta(hours=1)]
         if len(hour) >= self.cfg.hourly_sessions:
             found.append((hour[len(hour) - self.cfg.hourly_sessions] + timedelta(hours=1),
                           f"{len(hour)} sessions in the last hour, cap {self.cfg.hourly_sessions}"))
@@ -6545,39 +6556,48 @@ class Runner:
         what the claim's 15 minutes leave beside the session; one stopped there
         goes on after the poll (finish_clones), under no claim."""
         spare = (CLAIM_LEASE - RESEARCH_MARGIN).total_seconds() - self.cfg.timeout
-        next_ack = [time.monotonic() + self.cfg.interval]
-
-        def on_wait():
-            if time.monotonic() > next_ack[0]:
-                self.acknowledge_new(api)
-                next_ack[0] = time.monotonic() + self.cfg.interval
-
         self.vitals_call("stage", "refresh")
         try:
-            return self.snapshots.for_team(team, h, max(60, min(CLONE_LIMIT, spare)), on_wait)
+            return self.snapshots.for_team(team, h, max(60, min(CLONE_LIMIT, spare)), self.acknowledging(api),
+                                           skip=[name for name in self.unclonable if self.left_out(name)])
         finally:
             self.vitals_call("stage", None)
 
+    def acknowledging(self, api):
+        """An on_wait that goes on reacting to new requests at each interval."""
+        due = [time.monotonic() + self.cfg.interval]
+
+        def on_wait():
+            if time.monotonic() > due[0]:
+                self.acknowledge_new(api)
+                due[0] = time.monotonic() + self.cfg.interval
+        return on_wait
+
+    def left_out(self, name):
+        """Whether finish_clones failed on `name` less than CLONE_RETRY ago and
+        there is still no copy of it."""
+        at = self.unclonable.get(name)
+        return at is not None and time.monotonic() - at < CLONE_RETRY and not self.snapshots.cloned(name)
+
     def clones_left(self):
-        now = time.monotonic()
-        return [name for name in self.snapshots.unfinished
-                if name not in self.unclonable or now - self.unclonable[name] >= CLONE_RETRY]
+        return [name for name in self.snapshots.unfinished if not self.left_out(name)]
 
     def finish_clones(self):
         """The first clones an item could not wait for, given their full time.
-        One that does not end even then is left out of the answers for
-        CLONE_RETRY, or the item would be released forever: the network may have
-        been down, so it is not left out for good."""
+        One with no copy even then, out of time or refused, is left out of the
+        answers for CLONE_RETRY, or the item would be released forever: the
+        network may have been down, so it is not left out for good."""
         names = self.clones_left()
         if not names or stopping.is_set():
             return
-        h = self.state.health()
+        h, token = self.state.health(), self.cfg.token()
+        on_wait = self.acknowledging(Api(self.cfg.api, token)) if token else None
         self.vitals_call("stage", "refresh")
         try:
-            self.snapshots.refresh(names, h, REFRESH_LIMIT, CLONE_LIMIT)
-            if not stopping.is_set():
-                self.unclonable.update(dict.fromkeys(self.snapshots.unfinished, time.monotonic()))
+            self.snapshots.refresh(names, h, REFRESH_LIMIT, CLONE_LIMIT, on_wait=on_wait)
         finally:
+            if not stopping.is_set():
+                self.unclonable.update({name: time.monotonic() for name in names if not self.snapshots.cloned(name)})
             self.snapshots.unfinished = []
             self.vitals_call("stage", None)
         self.save(h)
@@ -8156,7 +8176,8 @@ class Runner:
         ev = s.result or {}
         usd = self.session_cost(s, cfg.needs_max_budget_usd)
         if s.started:
-            h.setdefault("sessions", []).append({"at": iso(now), "usd": usd, "kind": "needs"})
+            h.setdefault("sessions", []).append({"at": iso(now), "usd": usd, "kind": "needs",
+                                                 **({"cut": True} if s.yielded else {})})
         if (s.yielded or not s.started) and iso(now) in data["judgeRuns"]:
             data["judgeRuns"].remove(iso(now))
         note_quota(h, s)

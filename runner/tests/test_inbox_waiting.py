@@ -230,6 +230,45 @@ class Refresh(Waiting):
         runner.unclonable["octo-org/api"] -= inbox.CLONE_RETRY
         self.assertEqual(runner.clones_left(), ["octo-org/api"])
 
+    def test_a_clone_refused_after_the_claims_share_is_answered_without_it(self):
+        self.fake.items = [mention()]
+        runner = self.runner()
+        script, calls = self.tmp / "failing_git.py", self.tmp / "git-calls.txt"
+        script.write_text(f"import sys\nopen({str(calls)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                          "sys.exit('fatal: early EOF')\n", encoding="utf-8")
+        real, limits = runner.snapshots.refresh, []
+
+        def refresh(names, h, limit, clone_limit, **kwargs):
+            limits.append(clone_limit)
+            return real(names, h, limit, 0 if len(limits) == 1 else clone_limit, **kwargs)
+
+        with mock.patch.object(runner.snapshots, "refresh", refresh):
+            runner.cfg.git = str(write_program(self.tmp / "failing-bin", "git", script))
+            runner.locked_poll()
+            self.assertEqual(self.sessions(), [])
+            self.assertIn("clone", calls.read_text(encoding="utf-8"))
+            calls.unlink()
+            runner.locked_poll()
+        self.assertIn("Repositories: none for this team", self.sessions()[0]["prompt"])
+        self.assertEqual(self.log("item")[-1]["result"], "completed")
+        # Left out, it is not cloned again before each answer either.
+        self.assertFalse(calls.exists())
+
+    def test_a_clone_after_the_poll_still_reacts_to_new_requests(self):
+        runner = self.runner()
+        runner.state.ensure()
+        runner.cfg.interval = 0
+        runner.snapshots.unfinished = ["octo-org/api"]
+
+        def refresh(names, h, limit, clone_limit, on_wait=None):
+            self.fake.items = [mention()]
+            on_wait()
+            return []
+
+        with mock.patch.object(runner.snapshots, "refresh", refresh):
+            runner.finish_clones()
+        self.assertEqual(len(self.fake.seen("PUT", "/v1/agents/reactions")), 1)
+
     def test_an_idle_runner_keeps_its_copies_fresh(self):
         runner = self.runner()
         path = self.cloned(runner, minutes=8)
@@ -302,6 +341,7 @@ class GivesWay(Waiting):
         entry = runner.state.needs()[0]["tasks"][TASK]
         self.assertEqual((entry["lastJudgedAt"], entry["fingerprint"]), (None, None))
         self.assertEqual(runner.state.needs()[0]["judgeRuns"], [])
+        spent, = runner.state.health()["sessions"]
         self.assertLess(checked["costAssumedUsd"], runner.cfg.needs_max_budget_usd / 2)
         self.answer_next(runner)
         os.environ["FAKE_IDLE_MODE"] = "quick"
@@ -309,6 +349,11 @@ class GivesWay(Waiting):
         self.assertEqual([e["outcome"] for e in self.log("needs") if e["action"] == "checked"],
                          ["interrupted", "nothing_done"])
         self.assertEqual(runner.yields, {})
+        # Its cost counts, but it takes none of the hour's sessions from the answers.
+        self.assertGreater(spent["usd"], 0)
+        runner.cfg.hourly_sessions, now = 1, datetime.now(timezone.utc)
+        self.assertIsNone(runner.over_budget({"sessions": [spent]}, now))
+        self.assertIsNotNone(runner.over_budget({"sessions": [{**spent, "cut": False}]}, now))
 
     def review(self, runner):
         """A runner about to review one project."""
