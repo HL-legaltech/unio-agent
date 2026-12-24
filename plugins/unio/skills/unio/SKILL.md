@@ -286,27 +286,30 @@ and follow it:
 
 - **Read it from Unio.** At the start of each turn while it is open, and
   before any report or milestone comment, call `get_task` and find it in
-  `pullRequests`: `state`, `checks`, `failingChecks`, `review`. This is the
-  last thing GitHub told Unio, and it names no commit: right after a push,
-  `checks: "none"` means none has reported yet, and `"passing"` may be about
-  the commit before. Confirm with `gh pr checks <number>` before you merge or
-  write a result beside a commit, and when an entry stays still for long.
+  `pullRequests` by `repository` and number: `state`, `checks`,
+  `failingChecks`, `review`. This is the last thing GitHub told Unio, and it
+  names no commit: right after a push, `checks: "none"` means none has
+  reported yet, and `"passing"` may be about the commit before. Confirm with
+  `gh pr checks <number> -R <owner/repo>` and, for the state,
+  `gh pr view <number> -R <owner/repo>` before you merge or write a result
+  beside a commit, and when an entry stays still for long: Unio can miss a
+  merge.
 - **Read the comments too,** at the same moments. Unio keeps only the
   verdict, so a review that only comments, as most bots post, changes
-  nothing in `review`. Use `gh pr view <number> --comments` and, for
-  findings on a line, `gh api --paginate
+  nothing in `review`. Use `gh pr view <number> -R <owner/repo> --comments`
+  and, for findings on a line, `gh api --paginate
   repos/<owner>/<repo>/pulls/<number>/comments`.
 - **Not in the list?** Unio does not know it (GitHub is not connected, or
   the key is missing, section 7); never report that as "no pull request".
-  Read `gh pr checks <number>` and `gh pr view <number>` instead.
+  Read the same `gh pr checks` and `gh pr view` instead.
 - **Without `gh`,** say once in the chat what you cannot see (the state, the
   comments or a check's log) and go on.
 - **Claude Code,** optional: when `command -v unio-pr-watch` finds the
   watcher, also run `unio-pr-watch <owner/repo> <number>` under Monitor
   with `timeout_ms: 3600000`, re-armed on every expiry, to hear of a change
   between turns.
-- **Failed check:** `gh pr checks <number>` links its run; read the log
-  (`gh run view <id> --log-failed`), fix, push.
+- **Failed check:** `gh pr checks` links its run; read the log
+  (`gh run view <id> -R <owner/repo> --log-failed`), fix, push.
 - **Review findings,** from people or bots: fix what is right, answer the
   rest in its thread with the reason or evidence, push the round in one
   push, then add the round's line to the pull request comment.
