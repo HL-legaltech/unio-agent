@@ -649,8 +649,8 @@ class SessionWatcher(HookCase):
         wait_for(self, lambda: any(b.get("taskId") == self.task for b in self.bodies()), 10,
                  "a copy that fails stopped the reports")
         self.assertTrue(kept.is_dir())
-        (kept / "in-the-way").rmdir()
-        kept.rmdir()
+        # In one step: emptying it first would date it later than the binding.
+        kept.rename(self.tmp / "aside")
         wait_for(self, lambda: self.binding().get("task"), 10, "the copy was never tried again")
         self.assertEqual(self.binding()["task"]["key"], "DEV-101")
         self.assertEqual(kept.stat().st_mtime_ns, recent.stat().st_mtime_ns)
