@@ -3539,6 +3539,7 @@ class Snapshots:
                 remove_tree(partial)
                 raise SnapshotError(f"{refused}; {e}") from None
         self._checkout(partial)
+        (partial / ".git" / "unio-inbox-refreshed").touch()
         os.replace(partial, path)
 
     def _has_gh(self):
@@ -3565,22 +3566,22 @@ class Snapshots:
         self._git(path, *self._network(), "diff", "--shortstat", "--no-renames", "--no-ext-diff", "HEAD",
                   "origin/HEAD", timeout=300, limit=limit)
         self._checkout(path)
-        self._git(path, "clean", "-ffdxq")
+        (path / ".git" / "unio-inbox-refreshed").touch()
 
-    def _checkout(self, path):
+    def _checkout(self, path, to="origin/HEAD"):
+        """The files of `to` and no others: a checkout killed part way also
+        leaves files that only the commit it was going to has."""
         half = path / ".git" / "unio-inbox-checkout"
         half.touch()
-        self._git(path, *self._network(), "checkout", "--quiet", "--detach", "--force", "origin/HEAD", timeout=300)
+        self._git(path, *self._network(), "checkout", "--quiet", "--detach", "--force", to, timeout=300)
+        self._git(path, "clean", "-ffdxq")
         half.unlink()
-        (path / ".git" / "unio-inbox-refreshed").touch()
 
     def _restore(self, path):
         """After a refresh that failed: a checkout that did not finish left files
         of two commits, so the copy goes back whole to the one HEAD names."""
-        half = path / ".git" / "unio-inbox-checkout"
-        if half.exists():
-            self._git(path, *self._network(), "checkout", "--quiet", "--detach", "--force", "HEAD", timeout=300)
-            half.unlink()
+        if (path / ".git" / "unio-inbox-checkout").exists():
+            self._checkout(path, "HEAD")
 
     @staticmethod
     def _remove_locks(path):
