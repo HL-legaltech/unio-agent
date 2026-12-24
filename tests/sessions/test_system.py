@@ -265,5 +265,75 @@ class Detach(Case):
             return None
 
 
+
+@unittest.skipIf(WINDOWS, "no runtime folder there")
+class FullRuntimeFolder(Case):
+    ROOM = {"f_blocks": 4, "f_bavail": 1, "f_files": 4, "f_favail": 1}
+
+    def setUp(self):
+        super().setUp()
+        self.state, self.runtime = self.tmp / "state", self.tmp / "run" / "unio" / "sessions"
+        (self.tmp / "run").mkdir(mode=0o700)
+        self.shape = mock.Mock(spec=os.statvfs(self.tmp), **self.ROOM)
+        for patcher in (mock.patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.tmp / "run")),
+                        mock.patch.object(os, "statvfs", return_value=self.shape),
+                        mock.patch.object(session_hook, "STATE", self.state),
+                        mock.patch.object(system, "detach")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_room_is_blocks_and_files(self):
+        for change, room in (({}, True), ({"f_bavail": 0}, False), ({"f_favail": 0}, False),
+                             # No limit to report.
+                             ({"f_blocks": 0, "f_bavail": 0, "f_files": 0, "f_favail": 0}, True)):
+            with self.subTest(change):
+                self.shape.configure_mock(**{**self.ROOM, **change})
+                self.assertEqual(system.has_room(self.tmp), room)
+
+    def test_an_old_end_does_not_come_back_once_there_is_room(self):
+        session_hook.write_presence("s", {"want": {"state": "ended"}})
+        self.shape.f_bavail = 0
+        self.assertEqual(session_hook.read_presence("s")["want"]["state"], "ended")
+        session_hook.write_presence("s", {"want": {"state": "idle"}})
+        self.assertTrue((self.state / "s.presence.json").exists())
+        for room in (0, 1):
+            self.shape.f_bavail = room
+            self.assertEqual(session_hook.read_presence("s")["want"]["state"], "idle")
+        session_hook.write_presence("s", {"want": {"state": "working"}})
+        self.assertEqual(session_hook.read_presence("s")["want"]["state"], "working")
+
+    def test_a_binding_survives_a_folder_that_fills_up(self):
+        session_hook.save("s", {"task": {"key": "DEV-1"}})
+        self.assertFalse((self.state / "s.json").exists())
+        self.shape.f_bavail = 0
+        self.assertEqual(session_hook.load("s")["task"]["key"], "DEV-1")
+        self.assertTrue(session_hook.keep_binding("s"))
+        self.assertEqual(json.loads((self.state / "s.json").read_text())["task"]["key"], "DEV-1")
+        # Even when the clock went back since.
+        later = time.time() + 600
+        os.utime(self.runtime / "s.json", (later, later))
+        session_hook.save("s", {"task": {"key": "DEV-2"}})
+        for room in (0, 1):
+            self.shape.f_bavail = room
+            session_hook.keep_binding("s")
+            self.assertEqual(session_hook.load("s")["task"]["key"], "DEV-2")
+
+    def test_a_late_copy_spares_a_binding_saved_to_the_disk_meanwhile(self):
+        session_hook.save("s", {"task": {"key": "DEV-1"}})
+        real = os.utime
+
+        def meanwhile(path, ns):
+            real(path, ns=ns)
+            self.shape.f_bavail = 0
+            # By another process, whose temporary file has its own name.
+            with mock.patch.object(os, "getpid", return_value=1):
+                session_hook.save("s", {"task": {"key": "DEV-2"}})
+
+        with mock.patch.object(os, "utime", meanwhile):
+            session_hook.keep_binding("s")
+        self.assertEqual(session_hook.load("s")["task"]["key"], "DEV-2")
+        self.assertEqual([p.name for p in self.state.iterdir() if p.name.endswith(".tmp")], [])
+
+
 if __name__ == "__main__":
     unittest.main()

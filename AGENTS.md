@@ -133,9 +133,14 @@ No AI attribution. Stage named paths only.
 - The session status (`scripts/session-status.sh` and `scripts/unio_sessions/`)
   is standard-library Python 3.9 or later and prints nothing: Python 3.9 reads
   no `Z` in `datetime.fromisoformat`, so times go through `watch.stamp`. On
-  Linux and macOS its state folder, file names and lock names are those of the
+  Linux and macOS the watcher's lock and state (`<id>.watch.*`) and the
+  binding's disk copy (`<id>.json`) keep the state folder and names of the
   hand-made hook it replaced, so a session that hook already watches is never
-  watched twice. Without Python it reports nothing.
+  watched twice. The presence file, the other locks and the binding as first
+  written live in `$XDG_RUNTIME_DIR/unio/sessions` where `system.runtime_dir`
+  trusts that folder, as on most Linux systems, and in the state folder
+  elsewhere. A hook that Claude Code waits for never renames a file onto the
+  disk there. Without Python it reports nothing.
 - Text a person reads at runtime (hook messages, command output) is Brazilian
   Portuguese: sentence case, no em dash, no emoji. Repository files are in
   English.

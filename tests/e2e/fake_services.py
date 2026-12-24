@@ -19,17 +19,21 @@ credential is needed.
   to Unio: in print mode it does not wait for the connection itself. It
   first waits out the connections the previous session left open, so none
   of their requests counts as this session's, and answers 503 when one
-  stays open past 10 s.
+  stays open past 10 s. With {"file": <glob>} in its body, the messages also
+  wait (up to 30 s) for a file that matches: a background hook's work, which
+  a session in print mode could end before.
 
 Every request becomes one JSON line in the log file.
 
 Usage: fake_services.py <port file> <log file> <token>=<org>...
 """
 
+import glob
 import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT_FILE, LOG = sys.argv[1:3]
@@ -37,6 +41,7 @@ TOKENS = dict(arg.split("=", 1) for arg in sys.argv[3:])
 LOCK = threading.Lock()
 MCP_SEEN = threading.Event()
 EXPECT_MCP = threading.Event()
+EXPECT_FILE = [None]
 OPEN = threading.Condition()
 open_connections = 0
 
@@ -141,6 +146,7 @@ class Handler(BaseHTTPRequestHandler):
             if not drained:
                 return self.send_json(503, {"error": "a connection of the previous session is still open"})
             MCP_SEEN.clear()
+            EXPECT_FILE[0] = body.get("file")
             EXPECT_MCP.set()
             return self.send_empty(204)
         if path == "/v1/mcp":
@@ -151,6 +157,10 @@ class Handler(BaseHTTPRequestHandler):
             if EXPECT_MCP.is_set():
                 MCP_SEEN.wait(30)
                 EXPECT_MCP.clear()
+            pattern, deadline = EXPECT_FILE[0], time.monotonic() + 30
+            while pattern and not glob.glob(pattern) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            EXPECT_FILE[0] = None
             log({"method": "POST", "path": path, "stream": bool(body.get("stream")),
                  "text": message_text(body)})
             return self.message(body)

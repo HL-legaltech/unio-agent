@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.1
+
+- Na maioria dos sistemas Linux, encerrar uma sessão não espera mais por um disco ocupado: o status da sessão passa pela memória, e o que precisa ficar no disco é gravado em segundo plano.
+
 ## 1.5.0
 
 - O agente passa a trabalhar em tarefas e projetos ligados a um cliente como em qualquer outro: comenta, planeja projetos e atualiza o status deles.

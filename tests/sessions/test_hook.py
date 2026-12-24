@@ -12,8 +12,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from support import (ENTRY, HOOK_LIMIT, LAUNCHER, SCRIPTS, WINDOWS, Transcript, base_env, kill, presence_id, processes,
-                     remove_tree, wait_for)
+from support import (ENTRY, HOOK_LIMIT, LAUNCHER, SCRIPTS, SLACK, WINDOWS, Transcript, base_env, kill, presence_id,
+                     processes, remove_tree, wait_for)
 import fake_api
 
 POSIX_ONLY = unittest.skipIf(WINDOWS, "lists processes by their arguments, which Windows does not show")
@@ -33,6 +33,7 @@ class HookCase(unittest.TestCase):
         self.session = str(uuid.uuid4())
         self.presence_id = presence_id(self.session)
         self.sessions = self.tmp / "state" / "unio" / "sessions"
+        self.short_lived = self.sessions
 
     def env(self, **extra):
         return base_env(self.tmp, **{"UNIO_SESSION_TOKEN_FILE": str(self.token_file),
@@ -59,7 +60,7 @@ class HookCase(unittest.TestCase):
 
     def presence(self):
         try:
-            return json.loads((self.sessions / f"{self.session}.presence.json").read_text())
+            return json.loads((self.short_lived / f"{self.session}.presence.json").read_text())
         except (OSError, ValueError):
             return {}
 
@@ -290,6 +291,185 @@ class SessionPresence(HookCase):
         self.assertFalse(old.exists())
 
 
+@unittest.skipIf(WINDOWS, "Windows has no runtime folder")
+class RuntimeFolder(HookCase):
+    """With $XDG_RUNTIME_DIR, no event waits on the disk under the sessions folder."""
+
+    # The hook with every rename into the sessions folder held for 3 s, as a
+    # busy disk holds it, and each one it makes itself noted.
+    SLOW = """if True:
+        import sys, time
+        sys.path.insert(0, sys.argv[1])
+        from unio_sessions import hook, system
+        rename = system.replace
+        def slow(src, dst):
+            if str(dst).startswith(str(hook.STATE)):
+                open(sys.argv[2], "a").write(str(dst) + "\\n")
+                time.sleep(3)
+            rename(src, dst)
+        system.replace = slow
+        started = time.monotonic()
+        hook.main(sys.stdin)
+        print(time.monotonic() - started)
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.runtime = self.tmp / "run"
+        self.runtime.mkdir(mode=0o700)
+        self.short_lived = self.runtime / "unio" / "sessions"
+
+    def env(self, **extra):
+        return super().env(**{"XDG_RUNTIME_DIR": str(self.runtime), **extra})
+
+    def bind_by_events(self):
+        self.hook("UserPromptSubmit", prompt="look at https://unio.so/app/tasks/DEV-101 please")
+        self.hook("PostToolUse", tool_name="mcp__plugin_unio_unio__get_task", tool_input={"task": "DEV-101"},
+                  tool_response=self.get_task_result())
+
+    def test_no_event_waits_for_a_rename_in_the_sessions_folder(self):
+        noted = self.tmp / "renames"
+        for event, fields in (("SessionStart", {"source": "startup"}),
+                              ("UserPromptSubmit", {"prompt": "https://unio.so/app/tasks/DEV-101"}),
+                              ("PostToolUse", {"tool_name": "mcp__plugin_unio_unio__get_task",
+                                               "tool_input": {"task": "DEV-101"},
+                                               "tool_response": self.get_task_result()}),
+                              ("Stop", {}), ("SessionEnd", {"reason": "exit"})):
+            with self.subTest(event):
+                data = {"session_id": self.session, "hook_event_name": event, **fields}
+                p = subprocess.run([sys.executable, "-I", "-c", self.SLOW, str(SCRIPTS), str(noted)],
+                                   input=json.dumps(data), capture_output=True, text=True, env=self.env(), timeout=30)
+                self.assertEqual((p.returncode, p.stderr), (0, ""))
+                self.assertFalse(noted.exists(), "the hook itself renamed a file on the disk")
+                self.assertLess(float(p.stdout), 0.5 * SLACK)
+        self.settled()
+        self.assertEqual(self.presence()["want"], {"state": "ended"})
+        wait_for(self, lambda: self.binding().get("task"), 10, "the binding never reached the sessions folder")
+
+    def test_only_the_binding_reaches_the_sessions_folder(self):
+        self.bind_by_events()
+        self.settled()
+        wait_for(self, lambda: self.binding().get("task"), 10, "the binding never reached the sessions folder")
+        self.assertEqual(sorted(f.name for f in self.sessions.iterdir()), [f"{self.session}.json"])
+        self.assertEqual(self.short_lived.stat().st_mode & 0o777, 0o700)
+
+    def test_the_binding_outlives_the_runtime_folder(self):
+        self.bind_by_events()
+        wait_for(self, lambda: self.binding().get("task"), 10, "the binding never reached the sessions folder")
+        self.settled()
+        remove_tree(self.runtime)
+        self.runtime.mkdir(mode=0o700)
+        self.transcript = self.tmp / ".claude" / "projects" / "-work" / f"{self.session}.jsonl"
+        self.transcript.parent.mkdir(parents=True)
+        self.transcript.write_text(json.dumps({"type": "user", "cwd": str(self.tmp)}) + "\n")
+        self.assertEqual(self.resume("DEV-101").returncode, 0)
+        self.api.requests.clear()
+        self.hook("UserPromptSubmit", prompt="go")
+        self.settled()
+        self.assertEqual([b.get("taskId") for b in self.bodies()], [self.task])
+
+    def resume(self, key):
+        return subprocess.run([sys.executable, "-I", str(ENTRY), "resume", key, "--list"], env=self.env(),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+
+    def test_resume_finds_a_binding_not_yet_copied(self):
+        transcript = self.tmp / ".claude" / "projects" / "-work" / f"{self.session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({"type": "user", "cwd": str(self.tmp)}) + "\n")
+        self.short_lived.mkdir(parents=True, mode=0o700)
+        for folder in (self.runtime / "unio", self.short_lived):
+            folder.chmod(0o700)
+        (self.short_lived / f"{self.session}.json").write_text(json.dumps({"task": {"id": self.task, "key": "DEV-7"}}))
+        p = self.resume("DEV-7")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(self.session, p.stdout)
+
+    def test_a_copy_that_lands_late_never_replaces_a_newer_binding(self):
+        self.bind_by_events()
+        wait_for(self, lambda: self.binding().get("task"), 10, "the binding never reached the sessions folder")
+        name = f"{self.session}.json"
+        self.assertEqual((self.sessions / name).stat().st_mtime_ns, (self.short_lived / name).stat().st_mtime_ns)
+        (self.sessions / name).write_text(json.dumps({"task": {"id": self.task, "key": "DEV-9"}}))
+        subprocess.run([sys.executable, "-I", str(ENTRY), "keep-binding", self.session], env=self.env(), check=True,
+                       timeout=20)
+        self.assertEqual(self.binding()["task"]["key"], "DEV-9")
+
+    def test_a_folder_that_cannot_be_trusted_leaves_everything_in_the_sessions_folder(self):
+        locked, shared = self.tmp / "locked", self.tmp / "shared"
+        locked.mkdir(mode=0o500)
+        shared.mkdir()
+        shared.chmod(0o777)
+        values = ["", "relative", str(self.tmp / "gone"), str(shared)]
+        if os.getuid() != 0:
+            values += [str(locked), "/"]  # not writable, and another user's
+        for value in values:
+            with self.subTest(value):
+                self.session, self.short_lived = str(uuid.uuid4()), self.sessions
+                self.hook("SessionStart", env=self.env(XDG_RUNTIME_DIR=value), source="startup")
+                self.assertEqual(self.settled()["want"], {"state": "idle"})
+
+    def test_a_binding_saved_after_the_clock_went_back_still_counts(self):
+        self.bind_by_events()
+        wait_for(self, lambda: self.binding().get("task"), 10, "the binding never reached the sessions folder")
+        self.settled()
+        later = time.time() + 7200
+        for folder in (self.short_lived, self.sessions):
+            os.utime(folder / f"{self.session}.json", (later, later))
+        self.task = str(uuid.uuid4())
+        self.hook("UserPromptSubmit", prompt="https://unio.so/app/tasks/DEV-202")
+        self.hook("PostToolUse", tool_name="mcp__plugin_unio_unio__get_task", tool_input={"task": "DEV-202"},
+                  tool_response=self.get_task_result("DEV-202"))
+        wait_for(self, lambda: self.binding()["task"]["key"] == "DEV-202", 10, "the older binding won")
+
+    def test_a_session_goes_on_when_the_runtime_folder_goes_away(self):
+        # The last logout removes it, under a session that goes on in tmux.
+        self.bind_by_events()
+        wait_for(self, lambda: self.binding().get("task"), 10, "the binding never reached the sessions folder")
+        self.settled()
+        remove_tree(self.runtime)
+        self.short_lived = self.sessions
+        self.hook("Stop")
+        self.settled()
+        self.hook("UserPromptSubmit", prompt="go")
+        self.settled()
+        self.assertEqual([(b["state"], b.get("taskId")) for b in self.bodies()][-2:],
+                         [("idle", None), ("working", self.task)])
+
+    def test_a_session_from_before_the_update_keeps_its_state(self):
+        self.sessions.mkdir(parents=True)
+        old = self.sessions / f"{self.session}.presence.json"
+        old.write_text(json.dumps({"want": {"state": "ended"}, "seq": 4, "requestedAt": time.time()}))
+        self.hook("Stop")
+        time.sleep(0.5)
+        self.assertEqual(self.bodies(), [], "a background event reopened an ended session")
+        # Its watcher, from before the update, sees the end only where it always was.
+        old.write_text(json.dumps({"want": {"state": "working"}, "seq": 5, "requestedAt": time.time()}))
+        self.hook("SessionEnd", reason="exit")
+        self.settled()
+        self.assertEqual((self.presence()["seq"], self.presence()["want"]), (6, {"state": "ended"}))
+        self.assertEqual(json.loads(old.read_text())["want"], {"state": "ended"})
+
+    def test_a_background_hook_that_lands_after_the_end_reports_nothing(self):
+        self.bind()
+        self.hook("SessionEnd", reason="exit")
+        self.settled()
+        self.hook("Stop")
+        self.hook("UserPromptSubmit", prompt="go")
+        time.sleep(1)
+        self.assertEqual([b["state"] for b in self.bodies()], ["ended"])
+
+    def test_old_files_go_after_30_days_but_not_while_claude_code_waits(self):
+        self.hook("SessionStart", source="startup")
+        self.settled()
+        old = self.short_lived / "old-session.presence.json"
+        old.write_text("{}")
+        os.utime(old, (time.time() - 31 * 86400,) * 2)
+        self.hook("SessionEnd", reason="exit")
+        self.assertTrue(old.exists(), "SessionEnd read a whole folder")
+        self.hook("Stop")
+        self.assertFalse(old.exists())
+
+
 class SessionWatcher(HookCase):
     """Under a Claude Code process, any event starts the session's watcher, which
     then reports in the hook's place until the session or the process ends.
@@ -440,6 +620,55 @@ class SessionWatcher(HookCase):
         wait_for(self, lambda: self.bodies()[-1]["state"] == "ended", 10, "the end never reached the page")
         self.assertEqual(self.watch_state().get("endedBy"), "session_end")
         self.assertIsNotNone(self.api.sessions.get(self.presence_id, {}).get("endedAt"), "the row was never ended")
+
+    @unittest.skipIf(WINDOWS, "Windows has no runtime folder")
+    def test_the_watcher_reads_and_reports_through_the_runtime_folder(self):
+        runtime = self.tmp / "run"
+        runtime.mkdir(mode=0o700)
+        self.short_lived = runtime / "unio" / "sessions"
+        self.bind()
+        old = self.sessions / f"{self.session}.presence.json"
+        old.write_text(json.dumps({"want": {"state": "ended"}, "seq": 4, "requestedAt": time.time() - 3600}))
+        self.write({"type": "user", "timestamp": self.at(5), "origin": {"kind": "human"},
+                    "message": {"role": "user", "content": "go"}})
+        proc, _ = self.start_claude("SessionStart", XDG_RUNTIME_DIR=str(runtime))
+        wait_for(self, lambda: any(b["state"] == "working" for b in self.bodies()), 10, "the watcher reported nothing")
+        self.assertEqual({b.get("taskId") for b in self.bodies()}, {self.task})
+        self.assertFalse(old.exists(), "an end from before the update could come back")
+        # Bound anew while it runs: the runtime folder's copy is the newer one.
+        other = str(uuid.uuid4())
+        (self.short_lived / f"{self.session}.json").write_text(json.dumps({"task": {"id": other, "key": "DEV-2"}}))
+        wait_for(self, lambda: any(b.get("taskId") == other for b in self.bodies()), 10,
+                 "the watcher never saw the new binding")
+        self.event(proc, "SessionEnd", reason="prompt_input_exit")
+        wait_for(self, lambda: not self.watchers(), 10, "the watcher outlived its session")
+        self.assertEqual(self.watch_state().get("endedBy"), "session_end")
+        self.assertFalse(old.exists())
+
+    @unittest.skipIf(WINDOWS, "Windows has no runtime folder")
+    def test_the_watcher_copies_a_binding_whose_detached_copy_was_lost(self):
+        runtime = self.tmp / "run"
+        folder = runtime / "unio" / "sessions"
+        for path in (runtime, runtime / "unio", folder):
+            path.mkdir(mode=0o700)
+        # Written to the runtime folder alone, as when keep-binding was killed.
+        recent, kept = folder / f"{self.session}.json", self.sessions / f"{self.session}.json"
+        # A folder in the copy's place makes the rename fail, as a full disk would.
+        (kept / "in-the-way").mkdir(parents=True)
+        recent.write_text(json.dumps({"task": {"id": self.task, "key": "DEV-101"}}))
+        self.write({"type": "user", "timestamp": self.at(5), "origin": {"kind": "human"},
+                    "message": {"role": "user", "content": "go"}})
+        proc, _ = self.start_claude("SessionStart", XDG_RUNTIME_DIR=str(runtime))
+        wait_for(self, lambda: any(b.get("taskId") == self.task for b in self.bodies()), 10,
+                 "a copy that fails stopped the reports")
+        self.assertTrue(kept.is_dir())
+        # In one step: emptying it first would date it later than the binding.
+        kept.rename(self.tmp / "aside")
+        wait_for(self, lambda: self.binding().get("task"), 10, "the copy was never tried again")
+        self.assertEqual(self.binding()["task"]["key"], "DEV-101")
+        self.assertEqual(kept.stat().st_mtime_ns, recent.stat().st_mtime_ns)
+        self.event(proc, "SessionEnd", reason="prompt_input_exit")
+        wait_for(self, lambda: not self.watchers(), 10, "the watcher outlived its session")
 
     def test_a_dead_claude_code_ends_the_session(self):
         self.write({"type": "user", "timestamp": self.at(5), "origin": {"kind": "human"},

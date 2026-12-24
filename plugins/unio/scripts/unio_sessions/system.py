@@ -9,6 +9,7 @@ creation FILETIME on Windows.
 """
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -40,6 +41,44 @@ def state_dir():
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / "unio" / "sessions"
     return Path(xdg or Path.home() / ".local" / "state") / "unio" / "sessions"
+
+
+def runtime_dir():
+    """$XDG_RUNTIME_DIR/unio/sessions, held in memory and gone at a reboot, or
+    None when this system has none to trust: unset (macOS, Windows, a cron
+    job), not this user's own, open to others, or not writable. Asked anew
+    each time, since the folder goes away with the user's last login, under
+    sessions that go on in tmux."""
+    root = os.environ.get("XDG_RUNTIME_DIR") or ""
+    if WINDOWS or not os.path.isabs(root):
+        return None
+    path = Path(root)
+    try:
+        st = os.stat(path)
+        for name in ("", "unio", "sessions"):
+            if name:
+                path = path / name
+                try:
+                    path.mkdir(mode=0o700)
+                except FileExistsError:
+                    pass
+                st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+                return None
+        return path if os.access(path, os.W_OK | os.X_OK) else None
+    except OSError:
+        return None
+
+
+def has_room(folder):
+    """Whether the runtime folder takes another file: it is capped at a share
+    of the memory, so it can be full while the disk has room."""
+    try:
+        room = os.statvfs(folder)
+    except OSError:
+        return False
+    # A total of 0 is a file system that reports no limit.
+    return not (room.f_blocks and not room.f_bavail or room.f_files and not room.f_favail)
 
 
 def try_lock(f):

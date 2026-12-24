@@ -7,7 +7,8 @@ header helper sends each folder its own workspace's token, and no token at all
 where its workspace has none, and that the session status hook, with the
 Python running this test, shows each session to Unio with its folder's token:
 its presence, and the row its watcher sends, which only a watcher tied to the
-Claude Code process sends.
+Claude Code process sends. On Linux the sessions get a runtime folder, and
+must report through it and still leave the task's binding on disk.
 
 Three folders under a throwaway HOME:
   "Proj Alpha"  mapped to org_Alpha in ~/.config/unio/projects, written in the
@@ -178,12 +179,19 @@ def main():
         # The session status's state inside the throwaway root, where each
         # system keeps it: on Windows under LOCALAPPDATA, apart from the
         # header helper's files under ~/.local/state, as on a real computer.
+        runtime_dir = None
         if WINDOWS:
             env["PATH"] = windows_path_without_git_tools(env.get("PATH", ""))
             env["LOCALAPPDATA"] = os.path.join(root, "localappdata")
             sessions_dir = os.path.join(root, "localappdata", "unio", "sessions")
         else:
             env["XDG_STATE_HOME"] = os.path.join(root, "state")
+            # Never the person's own: the session's short-lived files go there.
+            env.pop("XDG_RUNTIME_DIR", None)
+            if sys.platform.startswith("linux"):
+                env["XDG_RUNTIME_DIR"] = os.path.join(root, "run")
+                os.mkdir(env["XDG_RUNTIME_DIR"], 0o700)
+                runtime_dir = os.path.join(root, "run", "unio", "sessions")
             sessions_dir = os.path.join(root, "state", "unio", "sessions")
 
         sh = posix_shell()
@@ -200,10 +208,12 @@ def main():
 
         offset = 0
 
-        def run(folder, prompt):
+        def run(folder, prompt, until=None):
+            """One session; its answer waits for a file that matches `until`."""
             nonlocal offset
+            expected = json.dumps({"file": until}).encode()
             try:
-                urllib.request.urlopen(urllib.request.Request(base + "/control/expect-mcp", data=b"", method="POST"))
+                urllib.request.urlopen(urllib.request.Request(base + "/control/expect-mcp", data=expected, method="POST"))
             except urllib.error.HTTPError as refused:
                 check(False, "the fake API waits for this session's MCP connection",
                       refused.read().decode("utf-8", "replace"))
@@ -291,6 +301,31 @@ def main():
                   "watch.json: %s" % {k: state.get(k) for k in ("ended", "endedBy", "lastError", "pid")})
             return False
 
+        def check_runtime_folder(label, session, key):
+            """What Claude Code gave the hook led it to the runtime folder, the
+            end went through it, and the task the prompt named is on disk too."""
+            def read(folder, name):
+                try:
+                    with open(os.path.join(folder, name), encoding="utf-8") as f:
+                        return json.load(f)
+                except (OSError, ValueError):
+                    return {}
+
+            deadline = time.time() + 30
+            binding = {}
+            while time.time() < deadline and not binding:
+                binding = read(sessions_dir, session + ".json")
+                if not binding:
+                    time.sleep(0.5)
+            check(binding.get("candidate") == key, "%s: the binding reached the sessions folder" % label,
+                  "binding: %s; runtime folder's: %s" % (binding, read(runtime_dir, session + ".json")))
+            presence = read(runtime_dir, session + ".presence.json")
+            check((presence.get("want") or {}).get("state") == "ended",
+                  "%s: the session ended through the runtime folder" % label, "presence: %s" % presence)
+            on_disk = sorted(n for n in os.listdir(sessions_dir) if n.startswith(session))
+            check(set(on_disk) <= {session + end for end in (".json", ".watch.json", ".watch.lock")},
+                  "%s: no short-lived file is on the disk" % label, "sessions folder: %s" % on_disk)
+
         # 1. A folder mapped to its own workspace: /unio:doctor and the helper.
         done, entries = run(folders["Proj Alpha"], "/unio:doctor")
         check(done.returncode == 0, "alpha: claude -p exits 0",
@@ -317,7 +352,10 @@ def main():
               "plugin data: %s" % glob.glob(os.path.join(config, "plugins", "data", "*", "*")))
 
         # 2. A folder with no mapping uses the default workspace.
-        done, entries = run(folders["beta"], "Responda ok.")
+        # The prompt's hook runs in the background: the answer waits for the
+        # binding it writes, named by the session's id.
+        done, entries = run(folders["beta"], "Responda ok. https://unio.so/app/tasks/DEV-101",
+                            until=runtime_dir and os.path.join(glob.escape(runtime_dir), "?" * 36 + ".json"))
         check(done.returncode == 0, "beta: claude -p exits 0", (done.stderr or done.stdout)[-1500:])
         tokens = mcp_tokens(entries)
         check(tokens == {TOKEN_B}, "beta: every MCP request carried the default workspace's token",
@@ -343,6 +381,8 @@ def main():
         for session in (alpha_session, beta_session):
             if session:
                 watcher_ended(session)
+        if runtime_dir and beta_session:
+            check_runtime_folder("beta", beta_session, "DEV-101")
         try:
             with open(trace, encoding="utf-8") as f:
                 print("trace:\n  " + f.read().strip().replace("\n", "\n  "))
