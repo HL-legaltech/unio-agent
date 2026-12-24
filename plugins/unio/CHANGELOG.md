@@ -2,8 +2,8 @@
 
 ## 1.6.0
 
-- Num workspace com o GitHub conectado, o agente acompanha cada pull request pelo próprio Unio: se está aberto ou foi aceito, quais verificações falharam e se a revisão aprovou. Funciona igual em qualquer computador.
-- Sem o GitHub conectado, o agente continua lendo o pull request direto do GitHub.
+- Num workspace com o GitHub conectado, o agente acompanha cada pull request pelo próprio Unio, em qualquer computador: se está aberto ou já foi mesclado, quais verificações falharam e se a revisão aprovou.
+- Para ler os comentários da revisão e o motivo de uma falha, e nos workspaces sem o GitHub conectado, ele continua usando o gh (o programa do GitHub para o terminal).
 
 ## 1.5.1
 
