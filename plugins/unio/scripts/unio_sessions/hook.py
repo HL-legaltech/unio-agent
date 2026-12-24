@@ -152,8 +152,13 @@ def load(session):
 def save(session, data):
     data["updated_at"] = int(time.time())
     folder = short_lived()
-    write_json(folder / f"{session}.json", data)
+    recent, kept = folder / f"{session}.json", STATE / f"{session}.json"
+    before = max(modified(recent), modified(kept))
+    write_json(recent, data)
     if folder != STATE:
+        if modified(recent) <= before:
+            # The clock went back since: under its time this would pass for the older copy.
+            os.utime(recent, ns=(before + 1, before + 1))
         system.detach(["-I", str(ENTRY), "keep-binding", session])
 
 
