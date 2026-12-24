@@ -261,6 +261,8 @@ REPO_REFRESH = timedelta(minutes=10)
 REFRESH_LIMIT = 10
 REFRESH_THREADS = 4
 CLONE_LIMIT = 600
+# How long answers go on without a repository whose first clone did not end even in CLONE_LIMIT.
+CLONE_RETRY = 3600
 # Idle, a copy is refreshed before REPO_REFRESH, so an answer finds it fresh.
 IDLE_REFRESH = timedelta(minutes=7)
 # Nobody waits for an idle refresh, and it gives way to a request, so it gets the
@@ -3549,6 +3551,7 @@ class Snapshots:
                 remove_tree(partial)
                 raise SnapshotError(f"{refused}; {e}") from None
         self._checkout(partial)
+        (partial / ".git" / "unio-inbox-refreshed").touch()
         os.replace(partial, path)
 
     def _has_gh(self):
@@ -3575,22 +3578,22 @@ class Snapshots:
         self._git(path, *self._network(), "diff", "--shortstat", "--no-renames", "--no-ext-diff", "HEAD",
                   "origin/HEAD", timeout=300, limit=limit)
         self._checkout(path)
-        self._git(path, "clean", "-ffdxq")
+        (path / ".git" / "unio-inbox-refreshed").touch()
 
-    def _checkout(self, path):
+    def _checkout(self, path, to="origin/HEAD"):
+        """The files of `to` and no others: a checkout killed part way also
+        leaves files that only the commit it was going to has."""
         half = path / ".git" / "unio-inbox-checkout"
         half.touch()
-        self._git(path, *self._network(), "checkout", "--quiet", "--detach", "--force", "origin/HEAD", timeout=300)
+        self._git(path, *self._network(), "checkout", "--quiet", "--detach", "--force", to, timeout=300)
+        self._git(path, "clean", "-ffdxq")
         half.unlink()
-        (path / ".git" / "unio-inbox-refreshed").touch()
 
     def _restore(self, path):
         """After a refresh that failed: a checkout that did not finish left files
         of two commits, so the copy goes back whole to the one HEAD names."""
-        half = path / ".git" / "unio-inbox-checkout"
-        if half.exists():
-            self._git(path, *self._network(), "checkout", "--quiet", "--detach", "--force", "HEAD", timeout=300)
-            half.unlink()
+        if (path / ".git" / "unio-inbox-checkout").exists():
+            self._checkout(path, "HEAD")
 
     @staticmethod
     def _remove_locks(path):
@@ -4767,7 +4770,8 @@ def spend_clears(runs, cap):
 
 
 def review_spend(h, now):
-    """(review runs, review USD, USD of all runs) over the last 24 h."""
+    """(review runs, review USD, USD of all runs) over the last 24 h. One cut
+    short for a request is no run, though what it cost counts."""
     runs, usd, total = 0, 0.0, 0.0
     for r in h.get("sessions") or []:
         at = parse_iso(r.get("at")) if isinstance(r, dict) else None
@@ -4776,7 +4780,7 @@ def review_spend(h, now):
         cost = float(r.get("usd") or 0)
         total += cost
         if r.get("kind") == "review":
-            runs += 1
+            runs += 0 if r.get("cut") else 1
             usd += cost
     return runs, usd, total
 
@@ -5373,8 +5377,8 @@ class Runner:
         self.cfg = cfg
         self.state = State(cfg)
         self.snapshots = Snapshots(cfg, self.state)
-        # Repositories whose first clone did not end even in its full time: answers go on without them.
-        self.unclonable = set()
+        # Repository -> when its first clone last ran out of its full time (time.monotonic()).
+        self.unclonable = {}
         self._teams, self._teams_at = None, None
         self.presence = Presence(cfg, log=self.state.log)
         if vitals is None and cfg.vitals:
@@ -6555,12 +6559,15 @@ class Runner:
             self.vitals_call("stage", None)
 
     def clones_left(self):
-        return [name for name in self.snapshots.unfinished if name not in self.unclonable]
+        now = time.monotonic()
+        return [name for name in self.snapshots.unfinished
+                if name not in self.unclonable or now - self.unclonable[name] >= CLONE_RETRY]
 
     def finish_clones(self):
         """The first clones an item could not wait for, given their full time.
-        One that does not end even then is not waited for again, or the item
-        would be released forever."""
+        One that does not end even then is left out of the answers for
+        CLONE_RETRY, or the item would be released forever: the network may have
+        been down, so it is not left out for good."""
         names = self.clones_left()
         if not names or stopping.is_set():
             return
@@ -6569,7 +6576,7 @@ class Runner:
         try:
             self.snapshots.refresh(names, h, REFRESH_LIMIT, CLONE_LIMIT)
             if not stopping.is_set():
-                self.unclonable.update(self.snapshots.unfinished)
+                self.unclonable.update(dict.fromkeys(self.snapshots.unfinished, time.monotonic()))
         finally:
             self.snapshots.unfinished = []
             self.vitals_call("stage", None)
@@ -7512,7 +7519,8 @@ class Runner:
         ev = s.result or {}
         usd = self.session_cost(s, cfg.review_max_budget_usd)
         if s.started:
-            h.setdefault("sessions", []).append({"at": iso(started_at), "usd": usd, "kind": "review"})
+            h.setdefault("sessions", []).append({"at": iso(started_at), "usd": usd, "kind": "review",
+                                                 **({"cut": True} if s.yielded else {})})
         note_quota(h, s)
         now = utcnow()
         outcome, reason, error = review_outcome(s, v)
@@ -8149,7 +8157,7 @@ class Runner:
         usd = self.session_cost(s, cfg.needs_max_budget_usd)
         if s.started:
             h.setdefault("sessions", []).append({"at": iso(now), "usd": usd, "kind": "needs"})
-        elif iso(now) in data["judgeRuns"]:
+        if (s.yielded or not s.started) and iso(now) in data["judgeRuns"]:
             data["judgeRuns"].remove(iso(now))
         note_quota(h, s)
         others = sorted({name for name in s.tool_uses.values() if name not in NEEDS_TOOLS}) + foreign_reads(s, view)

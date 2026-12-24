@@ -169,6 +169,7 @@ class Snapshots(HomeCase):
         it: files of two commits, under a stamp still fresh)."""
         snapshots, path = self.snapshots()
         (path / "README.md").write_text("half\n", encoding="utf-8")
+        (path / "only-in-the-new-one.md").write_text("new\n", encoding="utf-8")
         (path / ".git" / "unio-inbox-checkout").touch()
         self.age(path, 8)
         return snapshots, path
@@ -188,6 +189,7 @@ class Snapshots(HomeCase):
         self.assertEqual((snap["commit"], snap["stale"]), (self.sha, True))
         self.assertIsNotNone(snap["refreshedAt"])
         self.assertEqual((path / "README.md").read_text(encoding="utf-8"), "api\n")
+        self.assertFalse((path / "only-in-the-new-one.md").exists())
 
     def test_a_copy_a_kill_left_half_way_is_overdue(self):
         self.profile(repos={"ABC": ["octo-org/api"]})
