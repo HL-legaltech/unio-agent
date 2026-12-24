@@ -46,9 +46,10 @@ def state_dir():
 def runtime_dir():
     """$XDG_RUNTIME_DIR/unio/sessions, held in memory and gone at a reboot, or
     None when this system has none to trust: unset (macOS, Windows, a cron
-    job), not this user's own, open to others, or not writable. Asked anew
-    each time, since the folder goes away with the user's last login, under
-    sessions that go on in tmux."""
+    job), not this user's own, open to others, not writable, or full, which
+    memory can be while the disk has room. Asked anew each time, since the
+    folder goes away with the user's last login, under sessions that go on in
+    tmux."""
     root = os.environ.get("XDG_RUNTIME_DIR") or ""
     if WINDOWS or not os.path.isabs(root):
         return None
@@ -65,6 +66,10 @@ def runtime_dir():
                 st = os.lstat(path)
             if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
                 return None
+        room = os.statvfs(path)
+        # A total of 0 is a file system that reports no limit.
+        if room.f_blocks and not room.f_bavail or room.f_files and not room.f_favail:
+            return None
         return path if os.access(path, os.W_OK | os.X_OK) else None
     except OSError:
         return None
