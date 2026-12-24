@@ -3610,6 +3610,8 @@ class Snapshots:
         for left in [*git.glob("*.lock"), *(git / "refs").rglob("*.lock"), *(git / "objects" / "pack").glob("tmp_*")]:
             try:
                 if time.time() - left.stat().st_mtime > STALE_LEFTOVER:
+                    # git makes a pack read-only at once, and Windows refuses to delete those.
+                    os.chmod(left, stat.S_IWRITE)
                     left.unlink()
             except OSError:
                 pass
@@ -6568,7 +6570,7 @@ class Runner:
         due = [time.monotonic() + self.cfg.interval]
 
         def on_wait():
-            if time.monotonic() > due[0]:
+            if time.monotonic() >= due[0]:
                 self.acknowledge_new(api)
                 due[0] = time.monotonic() + self.cfg.interval
         return on_wait
