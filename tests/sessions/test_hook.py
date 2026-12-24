@@ -408,6 +408,19 @@ class RuntimeFolder(HookCase):
                 self.hook("SessionStart", env=self.env(XDG_RUNTIME_DIR=value), source="startup")
                 self.assertEqual(self.settled()["want"], {"state": "idle"})
 
+    def test_a_binding_saved_after_the_clock_went_back_still_counts(self):
+        self.bind_by_events()
+        wait_for(self, lambda: self.binding().get("task"), 10, "the binding never reached the sessions folder")
+        self.settled()
+        later = time.time() + 7200
+        for folder in (self.short_lived, self.sessions):
+            os.utime(folder / f"{self.session}.json", (later, later))
+        self.task = str(uuid.uuid4())
+        self.hook("UserPromptSubmit", prompt="https://unio.so/app/tasks/DEV-202")
+        self.hook("PostToolUse", tool_name="mcp__plugin_unio_unio__get_task", tool_input={"task": "DEV-202"},
+                  tool_response=self.get_task_result("DEV-202"))
+        wait_for(self, lambda: self.binding()["task"]["key"] == "DEV-202", 10, "the older binding won")
+
     def test_a_session_goes_on_when_the_runtime_folder_goes_away(self):
         # The last logout removes it, under a session that goes on in tmux.
         self.bind_by_events()
