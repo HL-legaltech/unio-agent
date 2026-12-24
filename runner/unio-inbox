@@ -253,6 +253,8 @@ REPO_REFRESH = timedelta(minutes=10)
 REFRESH_LIMIT = 10
 REFRESH_THREADS = 4
 CLONE_LIMIT = 600
+# How long answers go on without a repository whose first clone did not end even in CLONE_LIMIT.
+CLONE_RETRY = 3600
 # Idle, a copy is refreshed before REPO_REFRESH, so an answer finds it fresh.
 IDLE_REFRESH = timedelta(minutes=7)
 # Nobody waits for an idle refresh, and it gives way to a request, so it gets the
@@ -5336,8 +5338,8 @@ class Runner:
         self.cfg = cfg
         self.state = State(cfg)
         self.snapshots = Snapshots(cfg, self.state)
-        # Repositories whose first clone did not end even in its full time: answers go on without them.
-        self.unclonable = set()
+        # Repository -> when its first clone last ran out of its full time (time.monotonic()).
+        self.unclonable = {}
         self._teams, self._teams_at = None, None
         self.presence = Presence(cfg, log=self.state.log)
         if vitals is None and cfg.vitals:
@@ -6514,12 +6516,15 @@ class Runner:
             self.vitals_call("stage", None)
 
     def clones_left(self):
-        return [name for name in self.snapshots.unfinished if name not in self.unclonable]
+        now = time.monotonic()
+        return [name for name in self.snapshots.unfinished
+                if name not in self.unclonable or now - self.unclonable[name] >= CLONE_RETRY]
 
     def finish_clones(self):
         """The first clones an item could not wait for, given their full time.
-        One that does not end even then is not waited for again, or the item
-        would be released forever."""
+        One that does not end even then is left out of the answers for
+        CLONE_RETRY, or the item would be released forever: the network may have
+        been down, so it is not left out for good."""
         names = self.clones_left()
         if not names or stopping.is_set():
             return
@@ -6528,7 +6533,7 @@ class Runner:
         try:
             self.snapshots.refresh(names, h, REFRESH_LIMIT, CLONE_LIMIT)
             if not stopping.is_set():
-                self.unclonable.update(self.snapshots.unfinished)
+                self.unclonable.update(dict.fromkeys(self.snapshots.unfinished, time.monotonic()))
         finally:
             self.snapshots.unfinished = []
             self.vitals_call("stage", None)

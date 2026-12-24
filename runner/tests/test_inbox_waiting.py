@@ -224,6 +224,11 @@ class Refresh(Waiting):
             runner.locked_poll()
         self.assertIn("Repositories: none for this team", self.sessions()[0]["prompt"])
         self.assertEqual(self.log("item")[-1]["result"], "completed")
+        # An hour later it gets its full time again.
+        runner.snapshots.unfinished = ["octo-org/api"]
+        self.assertEqual(runner.clones_left(), [])
+        runner.unclonable["octo-org/api"] -= inbox.CLONE_RETRY
+        self.assertEqual(runner.clones_left(), ["octo-org/api"])
 
     def test_an_idle_runner_keeps_its_copies_fresh(self):
         runner = self.runner()
