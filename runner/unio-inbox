@@ -58,6 +58,12 @@ session window is 90 % used, after 8 research runs in 24 h, or once all runs
 spent 60 % of UNIO_INBOX_DAILY_BUDGET_USD; with the weekly window 90 % used it
 answers without the web. Reply runs never hold the web themselves.
 
+Code requests: a reply run marks a task comment that asks for a change in a
+repository (codeRequest in its last line), and the log gets one code_request
+line saying whether such a request would start work: only when its author is one
+of UNIO_INBOX_CODE_REQUESTS_FROM and it names a repository of the task's team.
+That line is all: nothing starts, changes or reaches Unio because of it.
+
 Project reviews, with UNIO_REVIEW=on: inside a daily look window,
 when a poll found no item, the runner asks Unio which projects changed since
 their latest update and runs one session per chosen project, between inbox
@@ -132,6 +138,8 @@ UNIO_INBOX_RESEARCH_DAILY_RUNS (8 over any 24 h) and UNIO_INBOX_RESEARCH_MODEL
 UNIO_RUNNER_AUTOUPDATE (on or off; default on): a profile's self-update.
 UNIO_INBOX_MEMORY_FLOOR_GIB (a profile on Linux; default none): GiB of memory
 available below which answers wait.
+UNIO_INBOX_CODE_REQUESTS_FROM (default: nobody): the ids, comma separated, of the
+people whose code requests the log records as allowed.
 UNIO_INBOX_VITALS (on or off; default on): off reads none of the computer's
 vitals and reports no slow-answer cause. UNIO_INBOX_SHARE_PROGRAMS=0 leaves the
 heaviest programs' names out of the detail the agent's page gets.
@@ -196,7 +204,7 @@ except ImportError:  # a Python built without libffi: macOS and Windows then rea
 # web app answers project comments only once a live presence reports
 # "unio-inbox 1.7" or later (AGENT_INBOX_PROJECTS_SINCE), client notes from
 # 2.9 (AGENT_INBOX_CUSTOMERS_SINCE), and reads MAJOR.MINOR.
-VERSION = "2.10.0"
+VERSION = "2.11.0"
 # Asked for on every inbox read; a server that predates them refuses the field (see list_inbox).
 SUBJECTS = "task,project,customer"
 # What a server before client notes takes: its validator refuses "customer".
@@ -2442,6 +2450,8 @@ class Config:
         self.memory_floor, self.memory_error = (
             env_number(env, "UNIO_INBOX_MEMORY_FLOOR_GIB", 0, 0, 1024) if workspace else (None, None))
         self.model = env.get("UNIO_INBOX_MODEL") or None
+        self.code_requests_from = frozenset(
+            part.strip() for part in (env.get("UNIO_INBOX_CODE_REQUESTS_FROM") or "").split(",") if part.strip())
         web = (env.get("UNIO_INBOX_WEB") or "off").strip().lower()
         self.web = web if web in WEB_TOOLS else "off"
         self.web_tools = WEB_TOOLS[self.web]
@@ -3680,12 +3690,40 @@ def final_json(text):
 
 
 def parse_outcome(text):
-    """The final message's last line as {"outcome", "note"}."""
+    """The final message's last line as {"outcome", "note", "codeRequest"}."""
     data = final_json(text)
     if not data or data.get("outcome") not in OUTCOMES:
         return None
     note = data.get("note")
-    return {"outcome": data["outcome"], "note": short(note, 300) if isinstance(note, str) else None}
+    return {"outcome": data["outcome"], "note": short(note, 300) if isinstance(note, str) else None,
+            "codeRequest": parse_code_request(data.get("codeRequest"))}
+
+
+def parse_code_request(raw):
+    """{"repo", "summary"} from an outcome line's codeRequest, or None when it
+    has none or a malformed one: the item settles the same either way."""
+    if not isinstance(raw, dict):
+        return None
+    repo, summary = raw.get("repo"), raw.get("summary")
+    if not isinstance(summary, str) or not summary.strip() or not (repo is None or isinstance(repo, str)):
+        return None
+    return {"repo": printable(short(repo, 140)) if repo else None, "summary": printable(short(summary, 200))}
+
+
+def judge_code_request(request, item, repos, allowed):
+    """The code_request log line for one task comment. Who asked comes from the
+    server's item and the repository from repos.json (`repos`, the team's):
+    the session read the comment, so nothing it says decides either, and its
+    summary stays out of the log."""
+    author = (item.get("comment") or {}).get("author") or {}
+    known = {name.lower(): name for name in repos}
+    repo = known.get((request["repo"] or "").lower())
+    asked_by_person = author.get("kind") == "human" and isinstance(author.get("clerkId"), str)
+    may = asked_by_person and author["clerkId"] in allowed
+    would = ("not_a_person" if not asked_by_person else "author_not_allowed" if not may else
+             "no_repository" if not repo else "start")
+    return {"key": item.get("key"), "task": (item.get("task") or {}).get("key"), "repo": repo, "allowed": may,
+            "would": would}
 
 
 def parse_escalation(text):
@@ -5312,6 +5350,7 @@ class Verdict:
         self.retry = fields.get("retry")
         self.pause = fields.get("pause")
         self.claimed = fields.get("claimed")
+        self.code_request = fields.get("code_request")
         self.question = fields.get("question")
 
 
@@ -5989,7 +6028,7 @@ class Runner:
         outcome, error = check_outcome(parsed["outcome"], s.succeeded)
         if error:
             return Verdict("fail", cause="no_write", error=error)
-        return Verdict("ok", outcome=outcome, note=parsed["note"],
+        return Verdict("ok", outcome=outcome, note=parsed["note"], code_request=parsed["codeRequest"],
                        claimed=parsed["outcome"] if outcome != parsed["outcome"] else None)
 
     def _ended(self, s, now, timeout):
@@ -6482,6 +6521,10 @@ class Runner:
                                         f"unio-inbox:note:{key}:{claim['claimId']}")
             self.complete(api, item, claim, h, base, stats, v.outcome, v.note, wire, claimedOutcome=v.claimed,
                           error=v.error, reason=v.reason, noteError=note_error)
+            if v.code_request and subject == "task" and item.get("comment"):
+                repos = self.cfg.repos_for((record.get("team") or {}).get("identifier"))
+                self.state.log("code_request", **judge_code_request(v.code_request, item, repos,
+                                                                    self.cfg.code_requests_from))
             if v.pause:
                 self.pause(h, v.reason, v.error, v.pause, api, v.detail)
                 return "stop"

@@ -327,7 +327,8 @@ names it, and research_files a Markdown file as well; research_bad_file names as
 refuses (raw HTML); research_slow waits a minute after the checkpoint, and
 research_slow_silent before it, to be stopped. retry reports one overloaded
 retry of the AI service (system/api_retry) and waits a second before answering;
-hang reads the task and then waits a minute, for the runner's timeout."""
+hang reads the task and then waits a minute, for the runner's timeout.
+FAKE_CLAUDE_LAST replaces an ordinary answer's last line."""
 import json
 import os
 import re
@@ -471,7 +472,8 @@ if mode == "retry":
           "error_status": 529, "error": "overloaded"})
     time.sleep(1.2)
 post_comment(content)
-result(content + "\n{\"outcome\":\"replied\",\"note\":\"answered the question\"}")
+result(content + "\n" + (os.environ.get("FAKE_CLAUDE_LAST")
+                          or "{\"outcome\":\"replied\",\"note\":\"answered the question\"}"))
 '''
 
 
