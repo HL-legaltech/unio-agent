@@ -3420,8 +3420,12 @@ class Snapshots:
         # Name -> when an idle refresh last tried it, so one that keeps failing waits its turn.
         self.tried = {}
 
-    def for_team(self, identifier, h, clone_limit=CLONE_LIMIT, on_wait=None):
-        return self.refresh(self.cfg.repos_for(identifier), h, REFRESH_LIMIT, clone_limit, on_wait=on_wait)
+    def for_team(self, identifier, h, clone_limit=CLONE_LIMIT, on_wait=None, skip=()):
+        names = [name for name in self.cfg.repos_for(identifier) if name not in skip]
+        return self.refresh(names, h, REFRESH_LIMIT, clone_limit, on_wait=on_wait)
+
+    def cloned(self, name):
+        return (self.path(name) / ".git").is_dir()
 
     def refresh(self, names, h, limit, clone_limit, after=REPO_REFRESH, cancel=None, on_wait=None):
         """The snapshots of `names`, those older than `after` refreshed side by
@@ -3454,7 +3458,7 @@ class Snapshots:
         due = []
         for name in self.cfg.all_repos().values():
             path = self.path(name)
-            if not (path / ".git").is_dir():
+            if not self.cloned(name):
                 continue
             seen = max(self._refreshed(path) or 0, self.tried.get(name, 0))
             if now - seen >= IDLE_REFRESH.total_seconds():
@@ -6502,39 +6506,48 @@ class Runner:
         what the claim's 15 minutes leave beside the session; one stopped there
         goes on after the poll (finish_clones), under no claim."""
         spare = (CLAIM_LEASE - RESEARCH_MARGIN).total_seconds() - self.cfg.timeout
-        next_ack = [time.monotonic() + self.cfg.interval]
-
-        def on_wait():
-            if time.monotonic() > next_ack[0]:
-                self.acknowledge_new(api)
-                next_ack[0] = time.monotonic() + self.cfg.interval
-
         self.vitals_call("stage", "refresh")
         try:
-            return self.snapshots.for_team(team, h, max(60, min(CLONE_LIMIT, spare)), on_wait)
+            return self.snapshots.for_team(team, h, max(60, min(CLONE_LIMIT, spare)), self.acknowledging(api),
+                                           skip=[name for name in self.unclonable if self.left_out(name)])
         finally:
             self.vitals_call("stage", None)
 
+    def acknowledging(self, api):
+        """An on_wait that goes on reacting to new requests at each interval."""
+        due = [time.monotonic() + self.cfg.interval]
+
+        def on_wait():
+            if time.monotonic() > due[0]:
+                self.acknowledge_new(api)
+                due[0] = time.monotonic() + self.cfg.interval
+        return on_wait
+
+    def left_out(self, name):
+        """Whether finish_clones failed on `name` less than CLONE_RETRY ago and
+        there is still no copy of it."""
+        at = self.unclonable.get(name)
+        return at is not None and time.monotonic() - at < CLONE_RETRY and not self.snapshots.cloned(name)
+
     def clones_left(self):
-        now = time.monotonic()
-        return [name for name in self.snapshots.unfinished
-                if name not in self.unclonable or now - self.unclonable[name] >= CLONE_RETRY]
+        return [name for name in self.snapshots.unfinished if not self.left_out(name)]
 
     def finish_clones(self):
         """The first clones an item could not wait for, given their full time.
-        One that does not end even then is left out of the answers for
-        CLONE_RETRY, or the item would be released forever: the network may have
-        been down, so it is not left out for good."""
+        One with no copy even then, out of time or refused, is left out of the
+        answers for CLONE_RETRY, or the item would be released forever: the
+        network may have been down, so it is not left out for good."""
         names = self.clones_left()
         if not names or stopping.is_set():
             return
-        h = self.state.health()
+        h, token = self.state.health(), self.cfg.token()
+        on_wait = self.acknowledging(Api(self.cfg.api, token)) if token else None
         self.vitals_call("stage", "refresh")
         try:
-            self.snapshots.refresh(names, h, REFRESH_LIMIT, CLONE_LIMIT)
-            if not stopping.is_set():
-                self.unclonable.update(dict.fromkeys(self.snapshots.unfinished, time.monotonic()))
+            self.snapshots.refresh(names, h, REFRESH_LIMIT, CLONE_LIMIT, on_wait=on_wait)
         finally:
+            if not stopping.is_set():
+                self.unclonable.update({name: time.monotonic() for name in names if not self.snapshots.cloned(name)})
             self.snapshots.unfinished = []
             self.vitals_call("stage", None)
         self.save(h)
