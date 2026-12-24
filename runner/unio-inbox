@@ -263,8 +263,9 @@ IDLE_REFRESH_LIMIT = 300
 IDLE_REFRESH_COUNT = 2
 # How long a stopped git may take to remove its own lock files before it is killed.
 GIT_STOP_GRACE = 3
-# A lock file this old in a copy was left by a git that was killed; git's own live for moments.
-STALE_LOCK = 60
+# A lock file or half a pack this old in a copy was left by a git that was stopped:
+# no other git of the runner works there when it looks.
+STALE_LEFTOVER = 60
 # Seconds between two looks at the inbox while the runner does work nobody waits for.
 WAITING_CHECK = 5
 # A review, a check or a needs pass cut short this many times in a row runs to its end.
@@ -3565,7 +3566,7 @@ class Snapshots:
     def _refresh(self, path, limit):
         """Only the calls that use the network stop at `limit`: they leave the
         files as they were. The checkout after them runs to its end."""
-        self._remove_locks(path)
+        self._remove_leftovers(path)
         self._git(path, *self._network(), "fetch", "--prune", "--quiet", "origin", timeout=300, limit=limit)
         self._git(path, *self._network(), "remote", "set-head", "origin", "--auto", timeout=120, limit=limit)
         # A diff asks the remote, in one request, for every blob the checkout will need.
@@ -3590,14 +3591,15 @@ class Snapshots:
             self._checkout(path, "HEAD")
 
     @staticmethod
-    def _remove_locks(path):
-        """A git killed outright leaves its lock files, which would fail every
-        refresh of this copy from then on."""
+    def _remove_leftovers(path):
+        """A git stopped part way leaves its lock files, which would fail every
+        refresh of this copy from then on, and the pack it was receiving, which
+        git keeps for two weeks: one for each fetch cut on a slow network."""
         git = path / ".git"
-        for lock in [*git.glob("*.lock"), *(git / "refs").rglob("*.lock")]:
+        for left in [*git.glob("*.lock"), *(git / "refs").rglob("*.lock"), *(git / "objects" / "pack").glob("tmp_*")]:
             try:
-                if time.time() - lock.stat().st_mtime > STALE_LOCK:
-                    lock.unlink()
+                if time.time() - left.stat().st_mtime > STALE_LEFTOVER:
+                    left.unlink()
             except OSError:
                 pass
 

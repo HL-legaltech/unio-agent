@@ -197,16 +197,18 @@ class Snapshots(HomeCase):
         self.age(path, 0)
         self.assertEqual(snapshots.overdue(), ["octo-org/api"])
 
-    def test_a_lock_a_killed_git_left_does_not_hold_the_copy_back(self):
+    def test_what_a_stopped_git_left_goes_with_the_next_refresh(self):
         snapshots, path = self.snapshots()
         new = self.push("octo-org/api", "notes.md", "second\n")
         self.age(path)
-        lock = path / ".git" / "index.lock"
-        lock.touch()
-        old = time.time() - 2 * inbox.STALE_LOCK
-        os.utime(lock, (old, old))
+        lock, pack = path / ".git" / "index.lock", path / ".git" / "objects" / "pack" / "tmp_pack_a1b2c3"
+        old = time.time() - 2 * inbox.STALE_LEFTOVER
+        for left in (lock, pack):
+            left.touch()
+            os.utime(left, (old, old))
         snap, = self.refresh(snapshots)
         self.assertEqual((snap["commit"], snap.get("stale")), (new, None))
+        self.assertFalse(pack.exists())
 
     def test_the_most_overdue_copies_come_first(self):
         snapshots, path = self.snapshots()
