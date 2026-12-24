@@ -93,7 +93,7 @@ Research protects the plan: it waits while Claude's five-hour window is 90% used
 
 The service asks Unio for new requests every 30 seconds (`UNIO_INBOX_INTERVAL`). It takes a request first, so the thread and the agent's page show at once that it is being worked on, and only then brings its copies of the team's repositories up to date, side by side and for at most about 10 seconds. A copy that is not up to date by then is read as it was, and the session is told since when. While no request waits, the service refreshes the copies on its own, so an answer usually finds them fresh. A repository read for the first time has no copy yet, so that answer waits for the download; one too long for the 15 minutes Unio holds a request goes on by itself, and the request is taken again once it ends.
 
-Project reviews, needs checks and idle refreshes give way to a request: the service looks for one every 5 seconds while they run, stops them, answers, and starts them again afterwards. One that already wrote to Unio ends first, and one stopped three times in a row runs to its end. The Claude time a stopped review or check used still counts toward `UNIO_INBOX_DAILY_BUDGET_USD`.
+Project reviews, needs checks and idle refreshes give way to a request: the service looks for one every 5 seconds while they run, stops them, answers, and starts them again afterwards. One that already wrote to Unio ends first, and one stopped three times in a row runs to its end. A stopped review or check is not one of the day's, but the Claude time it used still counts toward `UNIO_INBOX_DAILY_BUDGET_USD`.
 
 ## Slow answers
 

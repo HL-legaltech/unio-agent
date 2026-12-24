@@ -296,6 +296,7 @@ class GivesWay(Waiting):
         self.assertEqual((checked["outcome"], checked["reason"]), ("interrupted", "yielded"))
         entry = runner.state.needs()[0]["tasks"][TASK]
         self.assertEqual((entry["lastJudgedAt"], entry["fingerprint"]), (None, None))
+        self.assertEqual(runner.state.needs()[0]["judgeRuns"], [])
         self.assertLess(checked["costAssumedUsd"], runner.cfg.needs_max_budget_usd / 2)
         self.answer_next(runner)
         os.environ["FAKE_IDLE_MODE"] = "quick"
@@ -322,6 +323,10 @@ class GivesWay(Waiting):
         line, = self.log("review")
         self.assertEqual((line["outcome"], line["reason"]), ("interrupted", "yielded"))
         self.assertEqual(runner.state.reviews()[0]["projects"], before)
+        # The day's reviews are not one fewer for it, though its cost counts.
+        runs, usd, _ = inbox.review_spend(runner.state.health(), inbox.utcnow())
+        self.assertEqual(runs, 0)
+        self.assertGreater(usd, 0)
         self.answer_next(runner)
         os.environ["FAKE_IDLE_MODE"] = "quick"
         runner.locked_poll()
