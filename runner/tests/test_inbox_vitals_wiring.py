@@ -1,5 +1,5 @@
 """How the runner drives Vitals: built from the config or injected, the
-refresh bracketed before the claim, each run opened and closed around its
+refresh bracketed inside the run, each run opened and closed around its
 sessions, the sampler started by the service alone and stopped before the
 presence ends."""
 import json
@@ -130,7 +130,7 @@ class Run(HomeCase):
         self.once(stub)
         # note_retries comes from the wait loop, which a quick fake run may never reach.
         names = [n for n in stub.names() if n != "note_retries"]
-        self.assertEqual(names, ["stage:refresh", "stage:None", "run_start", "run_end"])
+        self.assertEqual(names, ["run_start", "stage:refresh", "stage:None", "run_end"])
         item, = self.items()
         self.assertEqual(item["slow"], ["slow_unio"])
 
@@ -151,7 +151,7 @@ class Run(HomeCase):
         self.once(stub)
         item, = self.items()
         stages = item["stages"]
-        self.assertEqual(set(stages), {"refreshMs", "readyMs", "startMs", "sessionMs", "teardownMs", "settleMs",
+        self.assertEqual(set(stages), {"waitMs", "refreshMs", "readyMs", "startMs", "sessionMs", "teardownMs", "settleMs",
                                        "session"})
         self.assertEqual(stages["session"], "reply")
         # The fake waits 1.2 s after its retry, inside the session.
@@ -171,14 +171,17 @@ class Run(HomeCase):
         self.assertIn("readyMs", first["stages"])
         self.assertNotIn("readyMs", other["stages"])
 
-    def test_a_refresh_that_raises_still_closes_the_stage(self):
+    def test_a_refresh_that_raises_closes_the_stage_and_spends_the_attempt(self):
         stub = StubVitals()
         runner = inbox.Runner(inbox.Config(os.environ, "org_test"), vitals=stub)
         with mock.patch.object(runner.snapshots, "for_team", side_effect=RuntimeError("git")), \
-                mock.patch.object(inbox, "desk_memory", return_value=None), self.assertRaises(RuntimeError):
+                mock.patch.object(inbox, "desk_memory", return_value=None):
             runner.locked_poll(once=True)
-        self.assertEqual(stub.names()[:2], ["stage:refresh", "stage:None"])
-        self.assertNotIn("run_start", stub.names())
+        self.assertEqual(stub.names(), ["run_start", "stage:refresh", "stage:None", "run_end"])
+        # Already claimed, so left unsettled it would wait out the claim's 15 minutes.
+        self.assertEqual(len(self.fake.seen("POST", "/v1/agents/inbox/fail")), 1)
+        item, = self.items()
+        self.assertEqual((item["result"], item["cause"]), ("failed", "runner_error"))
 
     def test_the_working_body_carries_the_cause_vitals_reports(self):
         def found(stub):

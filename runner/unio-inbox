@@ -15,10 +15,11 @@ Each item is claimed on the server (so no machine or restart handles it
 twice), marked with an eyes reaction, and answered by one headless Claude Code
 session that has the Unio tools, scoped on the server to the item's live claim,
 its team and what its author may do, and read-only snapshots of the team's
-repositories. The session follows the responder protocol (see Files) and ends
-with a JSON outcome line, which is checked against the tool calls it made. The
-item is then completed; failed, so the server retries it (three attempts in
-all); or released without spending an attempt when the machine is the problem.
+repositories, refreshed for at most about 10 seconds once the item is claimed.
+The session follows the responder protocol (see Files) and ends with a JSON
+outcome line, which is checked against the tool calls it made. The item is then
+completed; failed, so the server retries it (three attempts in all); or
+released without spending an attempt when the machine is the problem.
 Low memory is one, on Linux: under 4 GiB available, under 1 GiB of free swap
 with under 8 GiB available, or a critical reading from unio-desk (its
 desk.json, under 90 s old) holds answers for 5 minutes and skips the reviews
@@ -29,6 +30,11 @@ Every prompt names the agent's writing language (GET /agents/me), and what the
 runner posts itself comes in that language, English or Brazilian Portuguese.
 A responder protocol holding the workspace marker gets the agent's teams and
 their repositories written in for each run.
+
+A person's request comes before the work nobody waits for: a review, a needs
+check, a needs pass or an idle refresh of the snapshots stops when one arrives
+and keeps its place. After three such stops in a row it runs to its end, except
+the refresh, which always stops.
 
 The runner tells Unio what it is doing (idle, the item and step it works on,
 or the problem that holds it), so the workspace sees it on the agent's page.
@@ -169,6 +175,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -189,7 +196,7 @@ except ImportError:  # a Python built without libffi: macOS and Windows then rea
 # web app answers project comments only once a live presence reports
 # "unio-inbox 1.7" or later (AGENT_INBOX_PROJECTS_SINCE), client notes from
 # 2.9 (AGENT_INBOX_CUSTOMERS_SINCE), and reads MAJOR.MINOR.
-VERSION = "2.9.0"
+VERSION = "2.10.0"
 # Asked for on every inbox read; a server that predates them refuses the field (see list_inbox).
 SUBJECTS = "task,project,customer"
 # What a server before client notes takes: its validator refuses "customer".
@@ -212,6 +219,7 @@ REACTION_WRITE = "mcp__unio__add_reaction"
 ACTING_WRITES = {"mcp__unio__update_task", "mcp__unio__create_task", "mcp__unio__create_label",
                  "mcp__unio__create_project", "mcp__unio__update_project", "mcp__unio__create_milestone",
                  "mcp__unio__update_milestone", "mcp__unio__post_project_update"}
+WRITES = COMMENT_WRITES | ACTING_WRITES | {REACTION_WRITE}
 PROJECT_CREATE = "mcp__unio__create_project"
 CAP_SUBTYPES = {"error_max_turns", "error_max_budget_usd"}
 MACHINE_PAUSE = timedelta(minutes=15)
@@ -241,6 +249,28 @@ CUSTOMER_SESSION_CAP = 720
 # The server refuses a retryAfter more than 24 h ahead; the margin absorbs clock skew.
 MAX_RETRY_AHEAD = timedelta(hours=24) - timedelta(minutes=5)
 REPO_REFRESH = timedelta(minutes=10)
+# Seconds an answer waits for its copies' refresh. A copy still behind then is
+# read as it was: 48.8 s of one measured wait was this refresh.
+REFRESH_LIMIT = 10
+REFRESH_THREADS = 4
+CLONE_LIMIT = 600
+# How long answers go on without a repository whose first clone did not end even in CLONE_LIMIT.
+CLONE_RETRY = 3600
+# Idle, a copy is refreshed before REPO_REFRESH, so an answer finds it fresh.
+IDLE_REFRESH = timedelta(minutes=7)
+# Nobody waits for an idle refresh, and it gives way to a request, so it gets the
+# time a large fetch over a slow network needs: one cut short starts over.
+IDLE_REFRESH_LIMIT = 300
+IDLE_REFRESH_COUNT = 2
+# How long a stopped git may take to remove its own lock files before it is killed.
+GIT_STOP_GRACE = 3
+# A lock file or half a pack this old in a copy was left by a git that was stopped:
+# no other git of the runner works there when it looks.
+STALE_LEFTOVER = 60
+# Seconds between two looks at the inbox while the runner does work nobody waits for.
+WAITING_CHECK = 5
+# A review, a check or a needs pass cut short this many times in a row runs to its end.
+YIELDS_MAX = 3
 LOG_MAX_BYTES = 5 * 1024 * 1024
 RUN_RETENTION = timedelta(days=14)
 # A research run's transcript is the only record of what it searched and read.
@@ -434,6 +464,7 @@ PROBLEMS = {
     "responder_missing": "the responder protocol is not installed",
     "claude_unavailable": "Claude Code could not be started",
     "interrupted": "the runner stopped during the run",
+    "repo_unavailable": "a first copy of the code is still being downloaded",
     "inbox_unreadable": "the inbox could not be read",
     "memory_pressure": "the workstation is low on memory",
     "research_lease": "too little of the claim was left for research",
@@ -1843,10 +1874,10 @@ class Vitals:
     It never raises: a failing signal or step is logged once. `on_change(reason,
     message, state)` is called, outside the Vitals lock, when the slow reason,
     the owner's detail or the state they are for changes: the working reason
-    during a run (run_start() to run_end()), else the idle one. The main thread brackets the pre-claim
-    refresh with stage("refresh") and stage(None), and hands each run's credited
-    retries over with note_retries(). vitals.json in the state folder gets
-    snapshot() at most every 30 s."""
+    during a run (run_start() to run_end()), else the idle one. The main thread
+    brackets the snapshots' refresh with stage("refresh") and stage(None), and
+    hands each run's credited retries over with note_retries(). vitals.json in
+    the state folder gets snapshot() at most every 30 s."""
 
     def __init__(self, state_dir, log=None, platform=None, reader=None, clock=time.monotonic, env=None,
                  health=None, scan=None, on_change=None):
@@ -1959,7 +1990,7 @@ class Vitals:
 
     def _extra(self, now):
         """The causes the engine does not hold: Unio's calls, the AI service's
-        retries, and a pre-claim refresh past REFRESH_SLOW."""
+        retries, and a refresh of the code copies past REFRESH_SLOW."""
         codes = set(self.health.causes())
         codes.update(c for c, until in self.retry_until.items() if until > now)
         if self.run is not None:
@@ -2015,6 +2046,8 @@ class Vitals:
         evidence = {code for code, res in STALL_OF.items() if stall.get(res, 0) >= STALL_THRESHOLDS[res]}
         evidence.update(run["retryCodes"])
         evidence.update(code for code, seq in self.health.causes().items() if seq > run["seq"])
+        # Active only while this run's own refresh lasts (_extra), so it always touches it.
+        evidence.add("updating_code")
         return working_cause(causes, evidence, now - run["start"], stalled), slow_order(causes, stalled)
 
     def _view(self):
@@ -2053,7 +2086,7 @@ class Vitals:
             return self.reported
 
     def stage(self, name):
-        """stage("refresh") before the pre-claim refresh, stage(None) after it."""
+        """stage("refresh") before a refresh of the code copies, stage(None) after it."""
         try:
             now = self.clock()
             with self.lock:
@@ -2443,7 +2476,7 @@ class Config:
         # Per review, and what a review stopped before its result is charged.
         self.review_max_budget = "0.5"
         self.review_max_budget_usd = float(self.review_max_budget)
-        # A mention that arrives during a review waits at most this long (s).
+        # The longest a request waits for a review that no longer gives way to it (s).
         self.review_timeout = 180.0
         # Claude usage is shared with interactive sessions: what reviews may take of it in any 24 h.
         self.review_daily_runs = 6
@@ -2497,7 +2530,7 @@ class Config:
         # Per check, and what a check stopped before its result is charged.
         self.needs_max_budget = "0.3"
         self.needs_max_budget_usd = float(self.needs_max_budget)
-        # A mention that arrives during a check waits at most this long (s).
+        # The longest a request waits for a check that no longer gives way to it (s).
         self.needs_timeout = 300.0
         status = (env.get("UNIO_STATUS") or "off").strip().lower()
         self.status_mode = status if status in STATUS_MODES else "off"
@@ -3349,6 +3382,30 @@ class SnapshotError(Exception):
     pass
 
 
+class SnapshotCut(SnapshotError):
+    """A git or gh call stopped before its end: the time was up, somebody
+    waits for an answer, or the runner is stopping."""
+
+
+class Limit:
+    """When the network calls of a refresh must stop: at `until` (monotonic),
+    once `cancel` (an Event) is set, or when the runner stops."""
+
+    def __init__(self, until=None, cancel=None):
+        self.until = until
+        self.cancel = cancel
+
+    def over(self):
+        """Why they must stop now, or None."""
+        if stopping.is_set():
+            return "the runner is stopping"
+        if self.cancel is not None and self.cancel.is_set():
+            return "an answer is waiting"
+        if self.until is not None and time.monotonic() >= self.until:
+            return "the time for it was up"
+        return None
+
+
 # Where a repository repos.json names lives, for a clone without gh.
 GITHUB = "https://github.com/"
 
@@ -3360,39 +3417,97 @@ class Snapshots:
     def __init__(self, cfg, state):
         self.cfg = cfg
         self.state = state
+        # The repositories whose first clone the last refresh() had to stop.
+        self.unfinished = []
+        # Name -> when an idle refresh last tried it, so one that keeps failing waits its turn.
+        self.tried = {}
 
-    def for_team(self, identifier, h):
-        found = []
-        for name in self.cfg.repos_for(identifier):
-            if stopping.is_set():
-                break
-            snap = self.ensure(name, h.setdefault("repos", {}).setdefault(name, {}))
-            if snap:
-                found.append(snap)
-        return found
+    def for_team(self, identifier, h, clone_limit=CLONE_LIMIT, on_wait=None, skip=()):
+        names = [name for name in self.cfg.repos_for(identifier) if name not in skip]
+        return self.refresh(names, h, REFRESH_LIMIT, clone_limit, on_wait=on_wait)
 
-    def ensure(self, name, record):
+    def cloned(self, name):
+        return (self.path(name) / ".git").is_dir()
+
+    def refresh(self, names, h, limit, clone_limit, after=REPO_REFRESH, cancel=None, on_wait=None):
+        """The snapshots of `names`, those older than `after` refreshed side by
+        side for at most `limit` seconds in all; one with no copy yet is cloned,
+        within `clone_limit`. Every git has ended by the time this returns, so
+        none writes in a copy a session reads. `on_wait` runs here, in the
+        caller's thread, while they work."""
+        self.unfinished = []
+        # One name per folder: two threads must never share one.
+        names = list({name.casefold(): name for name in names}.values())
+        if not names or stopping.is_set():
+            return []
+        began = time.monotonic()
+        limits = Limit(began + limit, cancel), Limit(began + clone_limit, cancel)
+        records = {name: {} for name in names}
+        with ThreadPoolExecutor(max_workers=REFRESH_THREADS) as pool:
+            jobs = {name: pool.submit(self.ensure, name, records[name], *limits, after) for name in names}
+            while wait(jobs.values(), timeout=0.2).not_done:
+                if on_wait:
+                    on_wait()
+        repos = h.setdefault("repos", {})
+        for name in names:
+            repos.setdefault(name, {}).update(records[name])
+        return [snap for snap in (jobs[name].result() for name in names) if snap]
+
+    def overdue(self, now=None):
+        """The mapped repositories with a copy older than IDLE_REFRESH, the one
+        refreshed or tried longest ago first."""
+        now = time.time() if now is None else now
+        due = []
+        for name in self.cfg.all_repos().values():
+            path = self.path(name)
+            if not self.cloned(name):
+                continue
+            seen = max(self._refreshed(path) or 0, self.tried.get(name, 0))
+            if now - seen >= IDLE_REFRESH.total_seconds():
+                due.append((seen, name))
+        return [name for _, name in sorted(due)]
+
+    def path(self, name):
+        return self.state.repos_dir / name.replace("/", "__")
+
+    @staticmethod
+    def _refreshed(path):
+        """When the copy at `path` was last refreshed (time.time()), or None:
+        also when a runner killed during a checkout left files of two commits,
+        whatever the stamp says."""
+        if (path / ".git" / "unio-inbox-checkout").exists():
+            return None
+        try:
+            return (path / ".git" / "unio-inbox-refreshed").stat().st_mtime
+        except OSError:
+            return None
+
+    def ensure(self, name, record, limit=None, clone_limit=None, after=REPO_REFRESH):
         """The snapshot, cloned or refreshed when due; `record` is its health entry."""
-        path = self.state.repos_dir / name.replace("/", "__")
-        stamp = path / ".git" / "unio-inbox-refreshed"
+        path = self.path(name)
         stale = None
         try:
+            at = self._refreshed(path)
             if not (path / ".git").is_dir():
                 remove_tree(path)
-                self._clone(name, path)
-            elif not stamp.exists() or time.time() - stamp.stat().st_mtime >= REPO_REFRESH.total_seconds():
+                self._clone(name, path, clone_limit or Limit())
+            elif at is None or time.time() - at >= after.total_seconds():
                 try:
-                    self._refresh(path)
+                    self._refresh(path, limit or Limit())
                 except SnapshotError as e:
                     stale = e
                     self.state.log("repo_stale", repo=name, error=short(e, 300))
+                    self._restore(path)
             snap = {"repo": name, "path": str(path), "branch": self._branch(path),
                     "commit": self._git(path, "rev-parse", "--short=7", "HEAD")}
         except (SnapshotError, OSError) as e:
+            if isinstance(e, SnapshotCut):
+                self.unfinished.append(name)
             self.state.log("repo_unavailable", repo=name, error=short(e, 300))
             record.update(lastError=short(e, 300), lastErrorAt=iso(utcnow()))
             return None
-        refreshed = datetime.fromtimestamp(stamp.stat().st_mtime, timezone.utc) if stamp.exists() else None
+        at = self._refreshed(path)
+        refreshed = datetime.fromtimestamp(at, timezone.utc) if at is not None else None
         record.update(sha=snap["commit"], refreshedAt=iso(refreshed))
         if stale:
             record.update(lastError=short(stale, 300), lastErrorAt=iso(utcnow()))
@@ -3400,7 +3515,7 @@ class Snapshots:
             snap["refreshedAt"] = refreshed
         return snap
 
-    def _clone(self, name, path):
+    def _clone(self, name, path, limit):
         """gh clones what its login may read; without gh, or when gh fails (not
         installed, signed out), git clones it anonymously, which a public
         repository allows."""
@@ -3411,7 +3526,11 @@ class Snapshots:
         refused = None
         if self._has_gh():
             try:
-                self._run([self.cfg.gh, "repo", "clone", name, str(partial), "--", *options], 600, "gh repo clone")
+                self._run([self.cfg.gh, "repo", "clone", name, str(partial), "--", *options], CLONE_LIMIT,
+                          "gh repo clone", limit)
+            except SnapshotCut:
+                remove_tree(partial)
+                raise
             except SnapshotError as e:
                 refused = e
                 remove_tree(partial)
@@ -3420,11 +3539,15 @@ class Snapshots:
         if refused:
             try:
                 self._run([self.cfg.git, *self._network(), "clone", *options, f"{GITHUB}{name}.git", str(partial)],
-                          600, "git clone")
+                          CLONE_LIMIT, "git clone", limit)
+            except SnapshotCut:
+                remove_tree(partial)
+                raise
             except SnapshotError as e:
                 remove_tree(partial)
                 raise SnapshotError(f"{refused}; {e}") from None
         self._checkout(partial)
+        (partial / ".git" / "unio-inbox-refreshed").touch()
         os.replace(partial, path)
 
     def _has_gh(self):
@@ -3441,34 +3564,96 @@ class Snapshots:
             return reset
         return reset + ["-c", f"credential.https://github.com.helper=!{shell_word(self.cfg.gh)} auth git-credential"]
 
-    def _refresh(self, path):
-        self._git(path, *self._network(), "fetch", "--prune", "--quiet", "origin", timeout=300)
-        self._git(path, *self._network(), "remote", "set-head", "origin", "--auto", timeout=120)
+    def _refresh(self, path, limit):
+        """Only the calls that use the network stop at `limit`: they leave the
+        files as they were. The checkout after them runs to its end."""
+        self._remove_leftovers(path)
+        self._git(path, *self._network(), "fetch", "--prune", "--quiet", "origin", timeout=300, limit=limit)
+        self._git(path, *self._network(), "remote", "set-head", "origin", "--auto", timeout=120, limit=limit)
+        # A diff asks the remote, in one request, for every blob the checkout will need.
+        self._git(path, *self._network(), "diff", "--shortstat", "--no-renames", "--no-ext-diff", "HEAD",
+                  "origin/HEAD", timeout=300, limit=limit)
         self._checkout(path)
-        self._git(path, "clean", "-ffdxq")
-
-    def _checkout(self, path):
-        self._git(path, *self._network(), "checkout", "--quiet", "--detach", "--force", "origin/HEAD", timeout=300)
         (path / ".git" / "unio-inbox-refreshed").touch()
+
+    def _checkout(self, path, to="origin/HEAD"):
+        """The files of `to` and no others: a checkout killed part way also
+        leaves files that only the commit it was going to has."""
+        half = path / ".git" / "unio-inbox-checkout"
+        half.touch()
+        self._git(path, *self._network(), "checkout", "--quiet", "--detach", "--force", to, timeout=300)
+        self._git(path, "clean", "-ffdxq")
+        half.unlink()
+
+    def _restore(self, path):
+        """After a refresh that failed: a checkout that did not finish left files
+        of two commits, so the copy goes back whole to the one HEAD names."""
+        if (path / ".git" / "unio-inbox-checkout").exists():
+            self._checkout(path, "HEAD")
+
+    @staticmethod
+    def _remove_leftovers(path):
+        """A git stopped part way leaves its lock files, which would fail every
+        refresh of this copy from then on, and the pack it was receiving, which
+        git keeps for two weeks: one for each fetch cut on a slow network."""
+        git = path / ".git"
+        for left in [*git.glob("*.lock"), *(git / "refs").rglob("*.lock"), *(git / "objects" / "pack").glob("tmp_*")]:
+            try:
+                if time.time() - left.stat().st_mtime > STALE_LEFTOVER:
+                    # git makes a pack read-only at once, and Windows refuses to delete those.
+                    os.chmod(left, stat.S_IWRITE)
+                    left.unlink()
+            except OSError:
+                pass
 
     def _branch(self, path):
         ref = self._git(path, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
         return ref.split("/", 1)[1] if "/" in ref else ref
 
-    def _git(self, path, *args, timeout=60):
+    def _git(self, path, *args, timeout=60, limit=None):
         label = "git " + next(a for a in args if not a.startswith("-") and "=" not in a)
-        return self._run([self.cfg.git, "-C", str(path), "-c", f"core.hooksPath={os.devnull}", *args], timeout, label)
+        return self._run([self.cfg.git, "-C", str(path), "-c", f"core.hooksPath={os.devnull}", *args], timeout, label,
+                         limit)
 
     @staticmethod
-    def _run(argv, timeout, label):
+    def _run(argv, timeout, label, limit=None):
+        """The program's output, after its own `timeout` at most and, when it
+        has one, its `limit`. One stopped early is stopped with whatever it
+        started, and waited for."""
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}
+        until = time.monotonic() + timeout
+        why = limit.over() if limit else None
+        if why:
+            raise SnapshotCut(f"{label}: {why}")
         try:
-            p = text_run(argv, timeout=timeout, env=env)
-        except (OSError, subprocess.TimeoutExpired) as e:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 encoding="utf-8", errors="replace", env=env, **group_flags())
+        except OSError as e:
             raise SnapshotError(f"{label}: {short(e, 200)}") from None
+        while True:
+            try:
+                out, err = p.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                why = limit.over() if limit else None
+                if why or time.monotonic() >= until:
+                    Snapshots._stop(p)
+                    raise (SnapshotCut(f"{label}: {why}") if why else
+                           SnapshotError(f"{label}: timed out after {timeout} s")) from None
         if p.returncode != 0:
-            raise SnapshotError(f"{label}: exit {p.returncode}: {short(p.stderr or p.stdout, 300)}")
-        return p.stdout.strip()
+            raise SnapshotError(f"{label}: exit {p.returncode}: {short(err or out, 300)}")
+        return out.strip()
+
+    @staticmethod
+    def _stop(p):
+        for force in (False, True):
+            stop_group(p, force=force)
+            try:
+                p.communicate(timeout=GIT_STOP_GRACE)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        p.wait()
 
 
 def shell_word(path, windows=None):
@@ -4556,7 +4741,8 @@ def spend_clears(runs, cap):
 
 
 def review_spend(h, now):
-    """(review runs, review USD, USD of all runs) over the last 24 h."""
+    """(review runs, review USD, USD of all runs) over the last 24 h. One cut
+    short for a request is no run, though what it cost counts."""
     runs, usd, total = 0, 0.0, 0.0
     for r in h.get("sessions") or []:
         at = parse_iso(r.get("at")) if isinstance(r, dict) else None
@@ -4565,7 +4751,7 @@ def review_spend(h, now):
         cost = float(r.get("usd") or 0)
         total += cost
         if r.get("kind") == "review":
-            runs += 1
+            runs += 0 if r.get("cut") else 1
             usd += cost
     return runs, usd, total
 
@@ -4988,6 +5174,9 @@ class Session:
         # The seconds run_session gave it, which a client note caps below UNIO_INBOX_TIMEOUT.
         self.timeout = None
         self.interrupted = False
+        # A review or a check gives way to a person's request: asked, then done.
+        self.give_way = False
+        self.yielded = False
         self.stderr_tail = ""
         # The subscription's windows as the last rate_limit_event gave them (rate_limits()),
         # each with "at", when it arrived.
@@ -5010,10 +5199,18 @@ class Session:
         self.retry_credits = []
         # time.monotonic() at spawn, at the first stream event, at the result and at exit.
         self.spawned_at = self.first_event_at = self.result_at = self.exited_at = None
+        # time.time() at spawn, to compare with the server's times.
+        self.spawned_time = None
 
     @property
     def bad_init(self):
         return bool(self.unexpected_tools or self.unio_unavailable)
+
+    @property
+    def may_be_cut(self):
+        """Whether stopping it now loses nothing Unio may already have: it has
+        called no write and has not finished."""
+        return self.result is None and not any(name in WRITES for name in list(self.tool_uses.values()))
 
 
 class WebTrack:
@@ -5131,6 +5328,13 @@ def session_stages(s):
             "teardownMs": ms_between(s.result_at, s.exited_at)}
 
 
+def wait_ms(item, spawned):
+    """How long whoever asked waited for a session to start: the item's
+    createdAt, on the server's clock, to `spawned` (time.time())."""
+    at = parse_iso(item.get("createdAt") or (item.get("comment") or {}).get("createdAt"))
+    return max(0, int((spawned - at.timestamp()) * 1000)) if at and spawned is not None else None
+
+
 def with_settle(stats, started):
     """`stats` with settleMs: stats is built before the settlement it reports."""
     stages = dict(stats.get("stages") or {}, settleMs=int((time.monotonic() - started) * 1000))
@@ -5143,6 +5347,8 @@ class Runner:
         self.cfg = cfg
         self.state = State(cfg)
         self.snapshots = Snapshots(cfg, self.state)
+        # Repository -> when its first clone last ran out of its full time (time.monotonic()).
+        self.unclonable = {}
         self._teams, self._teams_at = None, None
         self.presence = Presence(cfg, log=self.state.log)
         if vitals is None and cfg.vitals:
@@ -5166,6 +5372,13 @@ class Runner:
         self.review_observed = {}
         # Whether this tick's review started a session: a needs pass then waits for the next empty poll.
         self.review_ran = False
+        # Whether a request showed up during work nobody waits for, which then gives way.
+        self.gave_way = False
+        # When the inbox was last asked about it (time.monotonic()), and each work's yields in a row.
+        self.waiting_asked_at = None
+        self.yields = {}
+        # When the last empty poll was: the work after it counts toward the wait for the next.
+        self.idle_since = None
         self.needs_pass_at = None
         self.needs_held = None
         self.needs_off_logged = set()
@@ -5314,10 +5527,14 @@ class Runner:
             self.state.log("token_missing", file=str(self.cfg.token_file))
 
     def next_wait(self):
-        """Seconds until the next poll: the interval, doubled per refused poll
-        while the token is refused, up to TOKEN_REFUSED_MAX_WAIT."""
+        """Seconds until the next poll: the interval since an empty one, none
+        when a request is known to wait, and doubled per refused poll while the
+        token is refused, up to TOKEN_REFUSED_MAX_WAIT."""
         if self.token.get("state") != "refused":
-            return self.cfg.interval
+            if self.gave_way:
+                return 0
+            spent = time.monotonic() - self.idle_since if self.idle_since is not None else 0
+            return max(0, self.cfg.interval - spent)
         count = self.token.get("refusedCount")
         count = count if isinstance(count, int) and count > 0 else 1
         return max(self.cfg.interval, min(self.cfg.interval * 2 ** min(count, 10), TOKEN_REFUSED_MAX_WAIT))
@@ -5446,21 +5663,31 @@ class Runner:
     def session_cost(self, s, cap=None):
         """What a session counts toward the rolling budget. One stopped before its
         result event (a timeout, a stop, a crash) printed no cost but may have
-        spent up to its cap; one stopped at init never reached the model."""
+        spent up to its cap; one that gave way to a request counts the share of
+        its time it used, or three of them would end the day's reviews; one
+        stopped at init never reached the model."""
         if s.result:
             return float(s.result.get("total_cost_usd") or 0)
         if s.tools is None or s.bad_init:
             return 0.0
-        return self.cfg.max_budget_usd if cap is None else cap
+        cap = self.cfg.max_budget_usd if cap is None else cap
+        if s.yielded and s.timeout and s.exited_at is not None:
+            return round(cap * min(1.0, (s.exited_at - s.spawned_at) / s.timeout), 4)
+        return cap
 
     def over_budget(self, h, now):
-        """(until, detail) while the rolling caps hold the runner back, else None."""
-        runs = []
+        """(until, detail) while the rolling caps hold the runner back, else
+        None. A run cut short for a request costs what it cost, but is none of
+        the hour's: each answer would otherwise count twice."""
+        runs, hour = [], []
         for r in h.get("sessions") or []:
             at = parse_iso(r.get("at")) if isinstance(r, dict) else None
             if at and at > now - timedelta(hours=24):
                 runs.append((at, float(r.get("usd") or 0)))
+                if at > now - timedelta(hours=1) and not r.get("cut"):
+                    hour.append(at)
         runs.sort()
+        hour.sort()
         found = []
         spent = sum(usd for _, usd in runs)
         if runs and spent >= self.cfg.daily_budget:
@@ -5471,7 +5698,6 @@ class Runner:
                     found.append((at + timedelta(hours=24),
                                   f"{spent:.2f} USD in 24 h, cap {self.cfg.daily_budget:g}"))
                     break
-        hour = [at for at, _ in runs if at > now - timedelta(hours=1)]
         if len(hour) >= self.cfg.hourly_sessions:
             found.append((hour[len(hour) - self.cfg.hourly_sessions] + timedelta(hours=1),
                           f"{len(hour)} sessions in the last hour, cap {self.cfg.hourly_sessions}"))
@@ -5537,7 +5763,7 @@ class Runner:
                     s.start_error = f"could not start {self.cfg.claude}: {e}"
                     return s
                 s.started = True
-                s.spawned_at = time.monotonic()
+                s.spawned_at, s.spawned_time = time.monotonic(), time.time()
                 reader = threading.Thread(target=self._read, args=(proc, s, transcript), daemon=True)
                 reader.start()
                 try:
@@ -5562,6 +5788,9 @@ class Runner:
                         self.kill(proc)
                     elif on_wait:
                         on_wait(s)
+                        if s.give_way and s.may_be_cut:
+                            s.yielded = True
+                            self.kill(proc)
                 s.exited_at = time.monotonic()
                 reader.join(timeout=10)
                 if not reader.is_alive():
@@ -5782,6 +6011,8 @@ class Runner:
         if s.interrupted:
             return Verdict("release", reason="interrupted", error="the runner stopped during the session",
                            retry=now + INTERRUPTED_RETRY)
+        if s.yielded:
+            return Verdict("release", reason="yielded", error="stopped to answer a request")
         ev = s.result or {}
         if s.stopped_by is not None:
             return Verdict("too_large", error="stopped on request")
@@ -5897,13 +6128,38 @@ class Runner:
         return api.call("GET", f"/agents/inbox?limit={FETCH_LIMIT}", timeout=timeout)
 
     def acknowledge_new(self, api):
+        """Eyes on what waits now. Returns the items listed."""
         try:
             status, data = self.list_inbox(api, timeout=10)
         except ApiUnreachable:
-            return
+            return []
         items = (data or {}).get("data") if isinstance(data, dict) else None
-        if status == 200 and isinstance(items, list):
-            self.acknowledge(api, items)
+        if status != 200 or not isinstance(items, list):
+            return []
+        self.acknowledge(api, items)
+        return items
+
+    def request_waiting(self, api):
+        """Whether a person's request waits, asked at most every WAITING_CHECK
+        during work nobody waits for. The server leaves out an item whose
+        retryAfter has not passed."""
+        now = time.monotonic()
+        if self.waiting_asked_at is None or now - self.waiting_asked_at >= WAITING_CHECK:
+            self.waiting_asked_at = now
+            if any(self.supported(item) and not is_agent_comment(item) for item in self.acknowledge_new(api)):
+                self.gave_way = True
+        return self.gave_way
+
+    def should_yield(self, api, work):
+        """Whether `work` stops now for a waiting request. Cut YIELDS_MAX times
+        in a row, it runs to its end, or steady requests would starve it."""
+        return self.request_waiting(api) and self.yields.get(work, 0) < YIELDS_MAX
+
+    def note_yield(self, work, yielded):
+        if yielded:
+            self.yields[work] = self.yields.get(work, 0) + 1
+        else:
+            self.yields.pop(work, None)
 
     def claim(self, api, item, base):
         """The claim names this runner's presence, so the item shows who works on
@@ -6011,21 +6267,8 @@ class Runner:
                                error=None if st == 200 else describe(st, d))
             return "continue"
 
-        # Cloned or refreshed before the claim: a first clone can take minutes.
         ready_ms, self.ready_ms = self.ready_ms, None
-        refresh_at = time.monotonic()
-        if subject == "customer":
-            # Notes are about the client, not code, and a client may have no team to pick repositories from.
-            snapshots = []
-        else:
-            self.vitals_call("stage", "refresh")
-            try:
-                snapshots = self.snapshots.for_team((record.get("team") or {}).get("identifier"), h)
-            finally:
-                self.vitals_call("stage", None)
-        refresh_ms = int((time.monotonic() - refresh_at) * 1000)
-        if stopping.is_set():
-            return "stop"
+        # Before the copies' refresh, which can take seconds: whoever asked sees at once that it was taken.
         claim = self.claim(api, item, base)
         if not claim:
             return "continue"
@@ -6071,11 +6314,23 @@ class Runner:
 
         # What a research run was: why it ran, when, where, and a gate that held it.
         research, triage = None, None
+        snapshots, refresh_ms, first_spawn = [], None, None
         self.vitals_call("run_start")
         try:
-            # Asked again after the claim: the snapshot refresh before it can take minutes.
+            refresh_at = time.monotonic()
+            # Notes are about the client, not code, and a client may have no team to pick repositories from.
+            if subject != "customer":
+                snapshots = self.fresh_copies(api, (record.get("team") or {}).get("identifier"), h)
+            refresh_ms = int((time.monotonic() - refresh_at) * 1000)
+            # Asked again after the refresh, which can take minutes for a first clone.
             low = desk_memory(self.cfg.memory_floor)
-            if low:
+            if stopping.is_set():
+                s, v = Session(), Verdict("release", reason="interrupted", error="the runner stopped before the session",
+                                          retry=utcnow() + INTERRUPTED_RETRY)
+            elif subject != "customer" and self.clones_left():
+                s, v = Session(), Verdict("release", reason="repo_unavailable", retry=utcnow() + UNIO_RETRY,
+                                          error="first clone unfinished: " + ", ".join(self.clones_left()))
+            elif low:
                 now = utcnow()
                 s, v = Session(), Verdict("release", reason="memory_pressure", error=low, detail=low,
                                           retry=now + MEMORY_PAUSE, pause=now + MEMORY_PAUSE)
@@ -6087,6 +6342,7 @@ class Runner:
                     s = self.run_session(item, build_prompt(item, snapshots, attempt, rerun, teams,
                                                             self.reply_web(item), self.language, thread=thread),
                                          snapshots, out, claim, on_wait)
+                    first_spawn = s.spawned_time
                     v = self.classify(s)
                     if v.kind == "research" and self.research_ready(item):
                         # Charged now: the research run below is charged on its own.
@@ -6129,7 +6385,8 @@ class Runner:
                  "web": s.web.counts(s.answer_body) if s.started else None,
                  "mode": "research" if research else None, "research": research and research["log"],
                  "triage": triage}
-        stages = {"refreshMs": refresh_ms, "readyMs": ready_ms, **session_stages(s)}
+        stages = {"waitMs": wait_ms(item, first_spawn if first_spawn is not None else s.spawned_time),
+                  "refreshMs": refresh_ms, "readyMs": ready_ms, **session_stages(s)}
         if s.started:
             # A research run's stages are its own session's, not the reply's that handed it over.
             stages["session"] = "research" if research else "reply"
@@ -6252,6 +6509,82 @@ class Runner:
         self.state.log("item", **base, **stats, result="failed", cause=v.cause, error=v.error, final=final or None,
                        failError=None if st == 200 else describe(st, d), replyError=reply_error)
         return "continue"
+
+    def fresh_copies(self, api, team, h):
+        """The team's snapshots, for an item already claimed. A first clone gets
+        what the claim's 15 minutes leave beside the session; one stopped there
+        goes on after the poll (finish_clones), under no claim."""
+        spare = (CLAIM_LEASE - RESEARCH_MARGIN).total_seconds() - self.cfg.timeout
+        self.vitals_call("stage", "refresh")
+        try:
+            return self.snapshots.for_team(team, h, max(60, min(CLONE_LIMIT, spare)), self.acknowledging(api),
+                                           skip=[name for name in self.unclonable if self.left_out(name)])
+        finally:
+            self.vitals_call("stage", None)
+
+    def acknowledging(self, api):
+        """An on_wait that goes on reacting to new requests at each interval."""
+        due = [time.monotonic() + self.cfg.interval]
+
+        def on_wait():
+            if time.monotonic() >= due[0]:
+                self.acknowledge_new(api)
+                due[0] = time.monotonic() + self.cfg.interval
+        return on_wait
+
+    def left_out(self, name):
+        """Whether finish_clones failed on `name` less than CLONE_RETRY ago and
+        there is still no copy of it."""
+        at = self.unclonable.get(name)
+        return at is not None and time.monotonic() - at < CLONE_RETRY and not self.snapshots.cloned(name)
+
+    def clones_left(self):
+        return [name for name in self.snapshots.unfinished if not self.left_out(name)]
+
+    def finish_clones(self):
+        """The first clones an item could not wait for, given their full time.
+        One with no copy even then, out of time or refused, is left out of the
+        answers for CLONE_RETRY, or the item would be released forever: the
+        network may have been down, so it is not left out for good."""
+        names = self.clones_left()
+        if not names or stopping.is_set():
+            return
+        h, token = self.state.health(), self.cfg.token()
+        on_wait = self.acknowledging(Api(self.cfg.api, token)) if token else None
+        self.vitals_call("stage", "refresh")
+        try:
+            self.snapshots.refresh(names, h, REFRESH_LIMIT, CLONE_LIMIT, on_wait=on_wait)
+        finally:
+            if not stopping.is_set():
+                self.unclonable.update({name: time.monotonic() for name in names if not self.snapshots.cloned(name)})
+            self.snapshots.unfinished = []
+            self.vitals_call("stage", None)
+        self.save(h)
+
+    def refresh_tick(self):
+        """After a poll that listed nothing: the copies most overdue, so the next
+        answer finds them fresh. A paused runner answers nothing and refreshes nothing."""
+        try:
+            h, now = self.state.health(), utcnow()
+            until = parse_iso(h.get("backoffUntil"))
+            token = self.cfg.token()
+            if stopping.is_set() or not token or until and until > now or desk_memory(self.cfg.memory_floor):
+                return
+            names = self.snapshots.overdue()[:IDLE_REFRESH_COUNT]
+            if not names:
+                return
+            api, cancel = Api(self.cfg.api, token), threading.Event()
+
+            def on_wait():
+                if self.request_waiting(api):
+                    cancel.set()
+
+            self.snapshots.refresh(names, h, IDLE_REFRESH_LIMIT, IDLE_REFRESH_LIMIT, IDLE_REFRESH, cancel, on_wait)
+            if not cancel.is_set():
+                self.snapshots.tried.update(dict.fromkeys(names, time.time()))
+            self.save(h)
+        except Exception as e:  # a refresh bug must never stop the answers
+            self.state.log("poll_error", error=f"idle refresh: {type(e).__name__}: {short(e, 400)}")
 
     def charge(self, h, s, at, kind=None, cap=None):
         """A session's cost toward the rolling budget, and its quota reading. Returns the USD charged."""
@@ -6780,6 +7113,9 @@ class Runner:
     def locked_poll(self, once=False):
         """The poll's listed count, None when the inbox could not be read, or BUSY
         when another poll (the service, or a manual --once) holds the lock."""
+        # Before anything that can fail or find the lock taken: kept, they would
+        # have serve() poll again at once, without a pause, for as long as that lasts.
+        self.gave_way, self.idle_since = False, None
         self.state.ensure()
         with file_lock(self.state.lock_file) as held:
             if not held:
@@ -6787,17 +7123,22 @@ class Runner:
             self.presence.start()
             self.state.sweep()
             listed = self.poll()
+            self.finish_clones()
             if once:
                 self.presence.close(ended=False)
                 self.save(self.state.health())
             elif listed == 0:
                 # Under the poll's lock, so the next sweep() cannot delete a session's MCP config.
                 self.review_ran = False
+                self.idle_since = time.monotonic()
                 self.review_tick()
-                if not self.review_ran:
+                if not self.review_ran and not self.gave_way:
                     self.needs_tick()
-                # No model runs here, so a review that just ran does not hold it back.
-                self.status_tick()
+                # No model runs in these two, so a review that just ran does not hold them back.
+                if not self.gave_way:
+                    self.status_tick()
+                if not self.gave_way:
+                    self.refresh_tick()
             return listed
 
     def serve(self, updater=None):
@@ -7136,15 +7477,13 @@ class Runner:
         self.save(h)
         step = ["reviewing_project" if self.review_route_ok else None]
         self.presence.set("working", step=step[0])
-        next_ack = [time.monotonic() + cfg.interval]
+        work = f"review:{pid}"
 
         def on_wait(s):
             if s.step and s.step != step[0]:
                 step[0] = s.step
                 self.presence.set("working", step=s.step)
-            if time.monotonic() > next_ack[0]:
-                self.acknowledge_new(api)
-                next_ack[0] = time.monotonic() + cfg.interval
+            s.give_way = self.should_yield(api, work)
 
         try:
             self.agent_teams(api)
@@ -7155,10 +7494,12 @@ class Runner:
             v = Verdict("fail", cause="runner_error", error=f"runner error: {type(e).__name__}: {short(e, 200)}")
         finally:
             h.pop("current", None)
+        self.note_yield(work, s.yielded)
         ev = s.result or {}
         usd = self.session_cost(s, cfg.review_max_budget_usd)
         if s.started:
-            h.setdefault("sessions", []).append({"at": iso(started_at), "usd": usd, "kind": "review"})
+            h.setdefault("sessions", []).append({"at": iso(started_at), "usd": usd, "kind": "review",
+                                                 **({"cut": True} if s.yielded else {})})
         note_quota(h, s)
         now = utcnow()
         outcome, reason, error = review_outcome(s, v)
@@ -7180,6 +7521,8 @@ class Runner:
                 entries[pid] = before
             else:
                 entries.pop(pid, None)
+            if s.yielded:
+                self.review_queue.insert(0, item)
         else:
             entry.update(outcome=outcome, at=iso(now))
             if outcome == "posted":
@@ -7410,9 +7753,14 @@ class Runner:
         if error:
             return self._needs_error(h, error, now, logging, result)
         result["people"] = people
-        found = {}
+        found, cut = {}, False
+
+        def gives_way():
+            return logging and self.should_yield(api, "needs_pass")
+
         for first in people:
-            if stopping.is_set():
+            cut = gives_way()
+            if stopping.is_set() or cut:
                 break
             rows, error = self.needs_search(api, first)
             if error:
@@ -7429,7 +7777,8 @@ class Runner:
         order = sorted(dict.fromkeys([*found, *entries]),
                        key=lambda t: str((entries.get(t) or {}).get("factsAt") or ""))
         for tid in order:
-            if stopping.is_set():
+            cut = cut or gives_way()
+            if stopping.is_set() or cut:
                 break
             quiet = self.needs_quiet.get(tid)
             if tid not in entries and quiet and quiet[0] == found.get(tid) and now - quiet[1] < QUIET_RECHECK:
@@ -7438,7 +7787,8 @@ class Runner:
             row = self.needs_task(ctx, tid, entries, found.get(tid))
             if row:
                 result["rows"].append(row)
-        self.needs_quiet = {tid: seen for tid, seen in self.needs_quiet.items() if tid in found}
+        if not cut:
+            self.needs_quiet = {tid: seen for tid, seen in self.needs_quiet.items() if tid in found}
         due = sorted((r for r in result["rows"] if r.get("due")),
                      key=lambda r: parse_iso(r["updatedAt"]) or datetime.min.replace(tzinfo=timezone.utc),
                      reverse=True)
@@ -7448,23 +7798,30 @@ class Runner:
         if due and mode != "on":
             due[0]["judge"] = f"would: {due[0]['why']}"
         elif due and not stopping.is_set():
-            checked = due[0]["key"]
-            due[0]["judge"] = self.needs_judge(ctx, h, data, due[0])
+            cut = cut or gives_way()
+            if not cut:
+                checked = due[0]["key"]
+                due[0]["judge"], cut = self.needs_judge(ctx, h, data, due[0])
         if not logging:
             return result
+        self.note_yield("needs_pass", cut and not checked)
+        if cut:
+            # What it did not reach is due as soon as the request is answered, not an interval later.
+            self.needs_pass_at = None
         if writing:
-            data["lastPassAt"] = iso(now)
+            if not cut:
+                data["lastPassAt"] = iso(now)
             self.state.save_needs(data)
-        if mode == "observe":
+        if mode == "observe" and not cut:
             self.needs_observe(result["rows"])
         errors = result["errors"]
         pending = sum(1 for r in result["rows"] if r["open"] and not r.get("skip"))
         self.needs_status(h).update(
-            lastPassAt=iso(now), open=pending,
+            **({} if cut else {"lastPassAt": iso(now), "open": pending}),
             judgedToday=len(data["judgeRuns"]), lastPassErrors=len(errors),
             **({"lastPassError": short(errors[0], 300), "lastPassErrorAt": iso(now)} if errors else {}))
-        self.state.log("needs", action="pass", mode=mode, people=len(people), found=len(found), read=read,
-                       tasks=len(result["rows"]), open=pending,
+        self.state.log("needs", action="pass", mode=mode, cut=cut or None, people=len(people),
+                       found=len(found), read=read, tasks=len(result["rows"]), open=pending,
                        writes=ctx["writes"] or None, checked=checked, held=block[0] if block else None,
                        ghSkipped=ctx["ghSkips"] or None,
                        errors=errors[:3] or None, durationMs=int((time.monotonic() - started) * 1000),
@@ -7728,7 +8085,7 @@ class Runner:
     def needs_judge(self, ctx, h, data, row):
         """One check: its start on disk first, then the session, then the items
         it names done, ticked by the runner after reading the task again.
-        Returns the row's check column."""
+        Returns the row's check column, and whether it gave way to a request."""
         cfg, api, view = self.cfg, ctx["api"], row["view"]
         low = desk_memory()
         blocked = ("memory_pressure", low) if low else None
@@ -7736,10 +8093,10 @@ class Runner:
             reason, error = self.ready()
             blocked = (reason, short(error, 300)) if reason else None
         if stopping.is_set():
-            return "no: the runner is stopping"
+            return "no: the runner is stopping", False
         if blocked:
             self.state.log("needs", action="check_skipped", task=view["key"], reason=blocked[0], detail=blocked[1])
-            return f"no: {blocked[1]}"
+            return f"no: {blocked[1]}", False
         now = utcnow()
         zone = cfg.needs_zone
         items = open_items(row["sections"])
@@ -7757,16 +8114,14 @@ class Runner:
         self.save(h)
         step = ["reading_task"]
         self.presence.set("working", taskId=view["id"], step=step[0])
-        next_ack = [time.monotonic() + cfg.interval]
+        work = f"needs:{view['id']}"
         started = time.monotonic()
 
         def on_wait(s):
             if s.step and s.step != step[0]:
                 step[0] = s.step
                 self.presence.set("working", taskId=view["id"], step=s.step)
-            if time.monotonic() > next_ack[0]:
-                self.acknowledge_new(api)
-                next_ack[0] = time.monotonic() + cfg.interval
+            s.give_way = self.should_yield(api, work)
 
         try:
             s = self.run_session(None, prompt, [], out, {}, on_wait, needs=True)
@@ -7776,11 +8131,13 @@ class Runner:
             v = Verdict("fail", cause="runner_error", error=f"runner error: {type(e).__name__}: {short(e, 200)}")
         finally:
             h.pop("current", None)
+        self.note_yield(work, s.yielded)
         ev = s.result or {}
         usd = self.session_cost(s, cfg.needs_max_budget_usd)
         if s.started:
-            h.setdefault("sessions", []).append({"at": iso(now), "usd": usd, "kind": "needs"})
-        elif iso(now) in data["judgeRuns"]:
+            h.setdefault("sessions", []).append({"at": iso(now), "usd": usd, "kind": "needs",
+                                                 **({"cut": True} if s.yielded else {})})
+        if (s.yielded or not s.started) and iso(now) in data["judgeRuns"]:
             data["judgeRuns"].remove(iso(now))
         note_quota(h, s)
         others = sorted({name for name in s.tool_uses.values() if name not in NEEDS_TOOLS}) + foreign_reads(s, view)
@@ -7824,7 +8181,7 @@ class Runner:
         self.state.save_needs(data)
         self.report_state(h, utcnow())
         self.save(h)
-        return f"yes: {row['why']}; {outcome}"
+        return f"yes: {row['why']}; {outcome}", s.yielded
 
     def needs_tick_write(self, ctx, data, view, row, ticks):
         """Tick what a check found done, on the task as it is now: if anyone

@@ -2,13 +2,13 @@
 public repository is read without gh too, or with gh signed out."""
 import json
 import os
-import shlex
-import subprocess
-import sys
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from inbox_support import HomeCase, inbox
+from inbox_support import HomeCase, inbox, write_program
 
 FAKE_GH = r'''
 """A gh that is installed but signed out, as `gh repo clone` then fails."""
@@ -26,44 +26,14 @@ sys.exit(4)
 class Snapshots(HomeCase):
     def setUp(self):
         super().setUp()
-        empty = self.tmp / "gitconfig"
-        empty.write_text("", encoding="utf-8")
-        github = self.tmp / "github"
-        # The runner's https://github.com/ addresses lead to local repositories here.
-        os.environ.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="1",
-                          GIT_CONFIG_KEY_0=f"url.{github.as_uri()}/.insteadOf", GIT_CONFIG_VALUE_0=inbox.GITHUB,
-                          GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
-                          GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid")
-        origin = github / "octo-org" / "api.git"
-        self.git("init", "--quiet", "--bare", "-b", "main", str(origin))
-        work = self.tmp / "work"
-        self.git("clone", "--quiet", str(origin), str(work))
-        (work / "README.md").write_text("api\n", encoding="utf-8")
-        self.git("-C", str(work), "add", "README.md")
-        self.git("-C", str(work), "commit", "--quiet", "-m", "first")
-        self.git("-C", str(work), "push", "--quiet", "origin", "HEAD:main")
-        self.sha = self.git("-C", str(work), "rev-parse", "--short=7", "HEAD")
+        self.sha = self.local_github("octo-org/api")
         self.gh_log = self.tmp / "gh.jsonl"
         os.environ["FAKE_GH_LOG"] = str(self.gh_log)
-
-    def git(self, *args):
-        done = subprocess.run(["git", *args], capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL)
-        if done.returncode:
-            raise AssertionError(f"git {' '.join(args)}: {done.stderr}")
-        return done.stdout.strip()
 
     def signed_out_gh(self):
         script = self.tmp / "fake_gh.py"
         script.write_text(FAKE_GH.lstrip(), encoding="utf-8")
-        if os.name == "nt":
-            launcher = self.tmp / "gh.cmd"
-            launcher.write_bytes(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n'.encode("utf-8"))
-        else:
-            launcher = self.tmp / "gh"
-            launcher.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"$@\"\n",
-                                encoding="utf-8")
-            launcher.chmod(0o755)
-        return launcher
+        return write_program(self.tmp / "gh-bin", "gh", script)
 
     def snapshot(self, gh, name="octo-org/api"):
         os.environ["UNIO_INBOX_GH"] = str(gh)
@@ -111,6 +81,149 @@ class Snapshots(HomeCase):
         network = inbox.Snapshots(cfg, inbox.State(cfg))._network()
         self.assertEqual(network[:2], ["-c", "credential.https://github.com.helper="])
         self.assertTrue(network[3].endswith(" auth git-credential"))
+
+    def snapshots(self):
+        """(a Snapshots, its copy of octo-org/api already cloned)."""
+        os.environ["UNIO_INBOX_GH"] = str(self.tmp / "no-gh")
+        cfg = inbox.Config(dict(os.environ), "org_test")
+        state = inbox.State(cfg)
+        state.ensure()
+        snapshots = inbox.Snapshots(cfg, state)
+        return snapshots, Path(snapshots.ensure("octo-org/api", {})["path"])
+
+    @staticmethod
+    def age(path, minutes=11):
+        """The copy as if last refreshed that long ago."""
+        old = time.time() - minutes * 60
+        os.utime(path / ".git" / "unio-inbox-refreshed", (old, old))
+
+    def refresh(self, snapshots, h=None, limit=30, **kwargs):
+        return snapshots.refresh(["octo-org/api"], {} if h is None else h, limit, 60, **kwargs)
+
+    def test_a_due_copy_moves_to_the_new_commit(self):
+        snapshots, path = self.snapshots()
+        new = self.push("octo-org/api", "notes.md", "second\n")
+        snap, = self.refresh(snapshots)
+        self.assertEqual(snap["commit"], self.sha, "a fresh copy is not asked again")
+        self.age(path)
+        h = {}
+        snap, = self.refresh(snapshots, h)
+        self.assertEqual((snap["commit"], snap.get("stale")), (new, None))
+        self.assertEqual((path / "notes.md").read_text(encoding="utf-8"), "second\n")
+        self.assertEqual(h["repos"]["octo-org/api"]["sha"], new)
+
+    def test_a_refresh_past_its_limit_leaves_the_copy_as_it_was(self):
+        snapshots, path = self.snapshots()
+        self.push("octo-org/api", "notes.md", "second\n")
+        self.age(path)
+        snapshots.cfg.git = str(self.slow_git())
+        began, h = time.monotonic(), {}
+        snap, = self.refresh(snapshots, h, limit=1)
+        # The fake fetch sleeps a minute: it was stopped, and has ended.
+        self.assertLess(time.monotonic() - began, 30)
+        self.assertEqual((snap["commit"], snap["stale"]), (self.sha, True))
+        self.assertIsNotNone(snap["refreshedAt"])
+        self.assertFalse((path / "notes.md").exists())
+        self.assertIn("the time for it was up", h["repos"]["octo-org/api"]["lastError"])
+        self.assertEqual(snapshots.unfinished, [])
+
+    def test_a_cancelled_refresh_ends_at_once(self):
+        snapshots, path = self.snapshots()
+        self.age(path)
+        snapshots.cfg.git = str(self.slow_git())
+        cancel, began = threading.Event(), time.monotonic()
+        snap, = self.refresh(snapshots, limit=50, cancel=cancel, on_wait=cancel.set)
+        self.assertLess(time.monotonic() - began, 30)
+        self.assertTrue(snap["stale"])
+
+    def test_a_first_clone_past_its_limit_is_unfinished(self):
+        os.environ["UNIO_INBOX_GH"] = str(self.tmp / "no-gh")
+        cfg = inbox.Config(dict(os.environ), "org_test")
+        cfg.git = str(self.slow_git())
+        state = inbox.State(cfg)
+        state.ensure()
+        snapshots = inbox.Snapshots(cfg, state)
+        self.assertEqual(snapshots.refresh(["octo-org/api"], {}, 1, 1), [])
+        self.assertEqual(snapshots.unfinished, ["octo-org/api"])
+        self.assertEqual([p.name for p in state.repos_dir.iterdir()], [])
+
+    def test_a_checkout_that_broke_off_never_reaches_a_session(self):
+        snapshots, path = self.snapshots()
+        self.push("octo-org/api", "README.md", "second\n")
+        self.age(path)
+        real = snapshots._git
+
+        def breaks(copy, *args, **kwargs):
+            if "checkout" in args and "origin/HEAD" in args:
+                (copy / "README.md").write_text("half\n", encoding="utf-8")
+                raise inbox.SnapshotError("git checkout: exit 1")
+            return real(copy, *args, **kwargs)
+
+        with mock.patch.object(snapshots, "_git", breaks):
+            snap, = self.refresh(snapshots)
+        self.assertEqual((snap["commit"], snap["stale"]), (self.sha, True))
+        self.assertEqual((path / "README.md").read_text(encoding="utf-8"), "api\n")
+
+    def killed_in_checkout(self):
+        """(a Snapshots, its copy as a runner killed during a checkout leaves
+        it: files of two commits, under a stamp still fresh)."""
+        snapshots, path = self.snapshots()
+        (path / "README.md").write_text("half\n", encoding="utf-8")
+        (path / "only-in-the-new-one.md").write_text("new\n", encoding="utf-8")
+        (path / ".git" / "unio-inbox-checkout").touch()
+        self.age(path, 8)
+        return snapshots, path
+
+    def test_a_fresh_copy_a_kill_left_half_way_is_refreshed_first(self):
+        snapshots, path = self.killed_in_checkout()
+        new = self.push("octo-org/api", "notes.md", "second\n")
+        snap, = self.refresh(snapshots)
+        self.assertEqual((snap["commit"], snap.get("stale")), (new, None))
+        self.assertEqual((path / "README.md").read_text(encoding="utf-8"), "api\n")
+        self.assertFalse((path / ".git" / "unio-inbox-checkout").exists())
+
+    def test_a_fresh_copy_a_kill_left_half_way_is_restored_without_the_network(self):
+        snapshots, path = self.killed_in_checkout()
+        snapshots.cfg.git = str(self.slow_git())
+        snap, = self.refresh(snapshots, limit=1)
+        self.assertEqual((snap["commit"], snap["stale"]), (self.sha, True))
+        self.assertIsNotNone(snap["refreshedAt"])
+        self.assertEqual((path / "README.md").read_text(encoding="utf-8"), "api\n")
+        self.assertFalse((path / "only-in-the-new-one.md").exists())
+
+    def test_a_copy_a_kill_left_half_way_is_overdue(self):
+        self.profile(repos={"ABC": ["octo-org/api"]})
+        snapshots, path = self.killed_in_checkout()
+        self.age(path, 0)
+        self.assertEqual(snapshots.overdue(), ["octo-org/api"])
+
+    def test_what_a_stopped_git_left_goes_with_the_next_refresh(self):
+        snapshots, path = self.snapshots()
+        new = self.push("octo-org/api", "notes.md", "second\n")
+        self.age(path)
+        lock, pack = path / ".git" / "index.lock", path / ".git" / "objects" / "pack" / "tmp_pack_a1b2c3"
+        old = time.time() - 2 * inbox.STALE_LEFTOVER
+        for left in (lock, pack):
+            left.touch()
+            os.utime(left, (old, old))
+        pack.chmod(0o444)
+        snap, = self.refresh(snapshots)
+        self.assertEqual((snap["commit"], snap.get("stale")), (new, None))
+        self.assertFalse(pack.exists())
+
+    def test_the_most_overdue_copies_come_first(self):
+        snapshots, path = self.snapshots()
+        self.profile(repos={"ABC": ["octo-org/api", "octo-org/web", "octo-org/new"]})
+        web = snapshots.path("octo-org/web")
+        (web / ".git").mkdir(parents=True)
+        (web / ".git" / "unio-inbox-refreshed").touch()
+        self.assertEqual(snapshots.overdue(), [])
+        self.age(path, 8)
+        self.age(web, 20)
+        # octo-org/new has no copy yet: only an answer clones.
+        self.assertEqual(snapshots.overdue(), ["octo-org/web", "octo-org/api"])
+        snapshots.tried["octo-org/web"] = time.time()
+        self.assertEqual(snapshots.overdue(), ["octo-org/api"])
 
 
 if __name__ == "__main__":
