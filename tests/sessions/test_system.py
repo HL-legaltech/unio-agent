@@ -309,10 +309,30 @@ class FullRuntimeFolder(Case):
         self.assertEqual(session_hook.load("s")["task"]["key"], "DEV-1")
         self.assertTrue(session_hook.keep_binding("s"))
         self.assertEqual(json.loads((self.state / "s.json").read_text())["task"]["key"], "DEV-1")
+        # Even when the clock went back since.
+        later = time.time() + 600
+        os.utime(self.runtime / "s.json", (later, later))
         session_hook.save("s", {"task": {"key": "DEV-2"}})
         for room in (0, 1):
             self.shape.f_bavail = room
+            session_hook.keep_binding("s")
             self.assertEqual(session_hook.load("s")["task"]["key"], "DEV-2")
+
+    def test_a_late_copy_spares_a_binding_saved_to_the_disk_meanwhile(self):
+        session_hook.save("s", {"task": {"key": "DEV-1"}})
+        real = os.utime
+
+        def meanwhile(path, ns):
+            real(path, ns=ns)
+            self.shape.f_bavail = 0
+            # By another process, whose temporary file has its own name.
+            with mock.patch.object(os, "getpid", return_value=1):
+                session_hook.save("s", {"task": {"key": "DEV-2"}})
+
+        with mock.patch.object(os, "utime", meanwhile):
+            session_hook.keep_binding("s")
+        self.assertEqual(session_hook.load("s")["task"]["key"], "DEV-2")
+        self.assertEqual([p.name for p in self.state.iterdir() if p.name.endswith(".tmp")], [])
 
 
 if __name__ == "__main__":

@@ -127,6 +127,17 @@ def short_lived():
     return STATE
 
 
+def drop_runtime_copy(name):
+    """Once `name` went to the disk because the runtime folder was full: the
+    older copy there would still be read in its place."""
+    folder = system.runtime_dir()
+    if folder:
+        try:
+            (folder / name).unlink()
+        except OSError:
+            pass
+
+
 def modified(path):
     try:
         return path.stat().st_mtime_ns
@@ -161,6 +172,8 @@ def save(session, data):
             # The clock went back since: under its time this would pass for the older copy.
             os.utime(recent, ns=(before + 1, before + 1))
         system.detach(["-I", str(ENTRY), "keep-binding", session])
+    else:
+        drop_runtime_copy(kept.name)
 
 
 def keep_binding(session, wait=COPY_WAIT):
@@ -175,14 +188,21 @@ def keep_binding(session, wait=COPY_WAIT):
         if not ok:
             return False
         kept = STATE / f"{session}.json"
-        with open(folder / f"{session}.json", "rb") as f:
-            written, data = os.fstat(f.fileno()).st_mtime_ns, f.read()
+        try:
+            with open(folder / f"{session}.json", "rb") as f:
+                written, data = os.fstat(f.fileno()).st_mtime_ns, f.read()
+        except FileNotFoundError:
+            return True
         if modified(kept) > written or modified(kept) == written and kept.read_bytes() == data:
             return True
         STATE.mkdir(parents=True, exist_ok=True)
         tmp = kept.with_name(f"{kept.name}.{os.getpid()}.tmp")
         tmp.write_bytes(data)
         os.utime(tmp, ns=(written, written))
+        if modified(kept) > written:
+            # Saved straight to the disk meanwhile, the runtime folder being full.
+            tmp.unlink()
+            return True
         system.replace(tmp, kept)
     return True
 
@@ -312,16 +332,10 @@ def read_presence(session):
 
 
 def write_presence(session, data):
-    name = f"{session}.presence.json"
-    folder, runtime = short_lived(), system.runtime_dir()
-    write_json(folder / name, data)
-    if runtime and folder != runtime:
-        # The runtime folder was full. Its older copy is read first, so an
-        # `ended` left there would end the session again.
-        try:
-            (runtime / name).unlink()
-        except OSError:
-            pass
+    path = short_lived() / f"{session}.presence.json"
+    write_json(path, data)
+    if path.parent == STATE:
+        drop_runtime_copy(path.name)
 
 
 def old_presence(session):
