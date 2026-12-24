@@ -2,7 +2,7 @@
 
 ## 1.5.1
 
-- No Linux, encerrar uma sessão não espera mais por um disco ocupado: o status da sessão passa pela memória, e só o vínculo com a tarefa vai para o disco, em segundo plano.
+- Na maioria dos sistemas Linux, encerrar uma sessão não espera mais por um disco ocupado: o status da sessão passa pela memória (`$XDG_RUNTIME_DIR`), e só o vínculo com a tarefa vai para o disco, em segundo plano. Sem essa pasta, tudo continua como antes.
 
 ## 1.5.0
 
