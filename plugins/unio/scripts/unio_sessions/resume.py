@@ -104,7 +104,12 @@ def binding_files():
     """Each session's binding, the newer copy where two folders hold one."""
     newest = {}
     for folder in (system.runtime_dir(), system.state_dir()):
-        for entry in folder.iterdir() if folder and folder.is_dir() else []:
+        try:
+            entries = list(folder.iterdir()) if folder else []
+        except OSError:
+            # None yet, or the runtime folder went away with the user's last login.
+            continue
+        for entry in entries:
             if not SESSION_FILE.match(entry.name):
                 continue
             try:
