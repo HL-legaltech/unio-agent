@@ -32,8 +32,9 @@ A responder protocol holding the workspace marker gets the agent's teams and
 their repositories written in for each run.
 
 A person's request comes before the work nobody waits for: a review, a needs
-check, a needs pass or an idle refresh of the snapshots stops when one arrives,
-keeps its place, and runs to its end after three such stops in a row.
+check, a needs pass or an idle refresh of the snapshots stops when one arrives
+and keeps its place. After three such stops in a row it runs to its end, except
+the refresh, which always stops.
 
 The runner tells Unio what it is doing (idle, the item and step it works on,
 or the problem that holds it), so the workspace sees it on the agent's page.
