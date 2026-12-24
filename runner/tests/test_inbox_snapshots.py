@@ -206,6 +206,7 @@ class Snapshots(HomeCase):
         for left in (lock, pack):
             left.touch()
             os.utime(left, (old, old))
+        pack.chmod(0o444)
         snap, = self.refresh(snapshots)
         self.assertEqual((snap["commit"], snap.get("stale")), (new, None))
         self.assertFalse(pack.exists())

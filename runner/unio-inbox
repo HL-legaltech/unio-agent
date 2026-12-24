@@ -3600,6 +3600,8 @@ class Snapshots:
         for left in [*git.glob("*.lock"), *(git / "refs").rglob("*.lock"), *(git / "objects" / "pack").glob("tmp_*")]:
             try:
                 if time.time() - left.stat().st_mtime > STALE_LEFTOVER:
+                    # git makes a pack read-only at once, and Windows refuses to delete those.
+                    os.chmod(left, stat.S_IWRITE)
                     left.unlink()
             except OSError:
                 pass
