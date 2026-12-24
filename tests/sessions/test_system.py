@@ -265,5 +265,21 @@ class Detach(Case):
             return None
 
 
+
+@unittest.skipIf(WINDOWS, "no runtime folder there")
+class RuntimeDir(Case):
+    def test_a_full_folder_is_none(self):
+        self.tmp.chmod(0o700)
+        real = os.statvfs(self.tmp)
+        room = {"f_blocks": 4, "f_bavail": 1, "f_files": 4, "f_favail": 1}
+        with mock.patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.tmp)), mock.patch.object(os, "statvfs") as statvfs:
+            for change, usable in (({}, True), ({"f_bavail": 0}, False), ({"f_favail": 0}, False),
+                                   # No limit to report.
+                                   ({"f_blocks": 0, "f_bavail": 0, "f_files": 0, "f_favail": 0}, True)):
+                with self.subTest(change):
+                    statvfs.return_value = mock.Mock(spec=real, **{**room, **change})
+                    self.assertEqual(system.runtime_dir(), self.tmp / "unio" / "sessions" if usable else None)
+
+
 if __name__ == "__main__":
     unittest.main()
