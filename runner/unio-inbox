@@ -5671,13 +5671,18 @@ class Runner:
         return cap
 
     def over_budget(self, h, now):
-        """(until, detail) while the rolling caps hold the runner back, else None."""
-        runs = []
+        """(until, detail) while the rolling caps hold the runner back, else
+        None. A run cut short for a request costs what it cost, but is none of
+        the hour's: each answer would otherwise count twice."""
+        runs, hour = [], []
         for r in h.get("sessions") or []:
             at = parse_iso(r.get("at")) if isinstance(r, dict) else None
             if at and at > now - timedelta(hours=24):
                 runs.append((at, float(r.get("usd") or 0)))
+                if at > now - timedelta(hours=1) and not r.get("cut"):
+                    hour.append(at)
         runs.sort()
+        hour.sort()
         found = []
         spent = sum(usd for _, usd in runs)
         if runs and spent >= self.cfg.daily_budget:
@@ -5688,7 +5693,6 @@ class Runner:
                     found.append((at + timedelta(hours=24),
                                   f"{spent:.2f} USD in 24 h, cap {self.cfg.daily_budget:g}"))
                     break
-        hour = [at for at, _ in runs if at > now - timedelta(hours=1)]
         if len(hour) >= self.cfg.hourly_sessions:
             found.append((hour[len(hour) - self.cfg.hourly_sessions] + timedelta(hours=1),
                           f"{len(hour)} sessions in the last hour, cap {self.cfg.hourly_sessions}"))
@@ -8126,7 +8130,8 @@ class Runner:
         ev = s.result or {}
         usd = self.session_cost(s, cfg.needs_max_budget_usd)
         if s.started:
-            h.setdefault("sessions", []).append({"at": iso(now), "usd": usd, "kind": "needs"})
+            h.setdefault("sessions", []).append({"at": iso(now), "usd": usd, "kind": "needs",
+                                                 **({"cut": True} if s.yielded else {})})
         if (s.yielded or not s.started) and iso(now) in data["judgeRuns"]:
             data["judgeRuns"].remove(iso(now))
         note_quota(h, s)

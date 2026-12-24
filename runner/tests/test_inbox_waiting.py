@@ -341,6 +341,7 @@ class GivesWay(Waiting):
         entry = runner.state.needs()[0]["tasks"][TASK]
         self.assertEqual((entry["lastJudgedAt"], entry["fingerprint"]), (None, None))
         self.assertEqual(runner.state.needs()[0]["judgeRuns"], [])
+        spent, = runner.state.health()["sessions"]
         self.assertLess(checked["costAssumedUsd"], runner.cfg.needs_max_budget_usd / 2)
         self.answer_next(runner)
         os.environ["FAKE_IDLE_MODE"] = "quick"
@@ -348,6 +349,11 @@ class GivesWay(Waiting):
         self.assertEqual([e["outcome"] for e in self.log("needs") if e["action"] == "checked"],
                          ["interrupted", "nothing_done"])
         self.assertEqual(runner.yields, {})
+        # Its cost counts, but it takes none of the hour's sessions from the answers.
+        self.assertGreater(spent["usd"], 0)
+        runner.cfg.hourly_sessions, now = 1, datetime.now(timezone.utc)
+        self.assertIsNone(runner.over_budget({"sessions": [spent]}, now))
+        self.assertIsNotNone(runner.over_budget({"sessions": [{**spent, "cut": False}]}, now))
 
     def review(self, runner):
         """A runner about to review one project."""
